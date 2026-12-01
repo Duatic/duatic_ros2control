@@ -54,8 +54,11 @@
 #include <ament_index_cpp/get_package_share_path.hpp>
 
 // collision detection (freezes the drives when two bodies of the robot get too close)
+#if __has_include(<duatic_collision/collision_detector.hpp>)
+#define DUATIC_COLLISION_EXISTS
 #include <duatic_collision/collision_detector.hpp>
 #include <duatic_collision/collision_interface.hpp>
+#endif
 
 // sdk
 #include <duatic_duadrive_interface/interface_utils.hpp>
@@ -122,10 +125,12 @@ public:
       state_interfaces.insert(state_interfaces.end(), drive_state_interfaces.begin(), drive_state_interfaces.end());
     }
 
+#ifdef DUATIC_COLLISION_EXISTS
     // Always exported (the interfaces cannot change after the export), also if the collision detection is off
     state_interfaces.emplace_back(create_interface_description<std::uint32_t>(
         this->get_hardware_info().name, "collision_state",
         static_cast<std::uint32_t>(duatic::collision::CollisionDetectionState::kUnavailable)));
+#endif
 
     // More interesting is now the internal state data mapping
     for (std::size_t i = 0; i < drives_.size(); i++) {
@@ -150,8 +155,10 @@ public:
       // mapping)
       state_interface_pre_mapping_.insert(state_mapping.begin(), state_mapping.end());
     }
+#ifdef DUATIC_COLLISION_EXISTS
     state_interface_pre_mapping_[get_interface_name(this->get_hardware_info().name, "collision_state")] =
         &collision_state_;
+#endif
 
     return state_interfaces;
   }
@@ -173,10 +180,12 @@ public:
     // Append the arm wide freeze mode field
     command_interfaces.emplace_back(
         create_interface_description<bool>(this->get_hardware_info().name, "freeze_mode", false));
+#ifdef DUATIC_COLLISION_EXISTS
     // Written by the controller that switches the check and ends freezes
     command_interfaces.emplace_back(create_interface_description<std::uint32_t>(
         this->get_hardware_info().name, "collision_request",
         static_cast<std::uint32_t>(duatic::collision::CollisionDetectionRequest::kNone)));
+#endif
 
     for (std::size_t i = 0; i < drives_.size(); i++) {
       auto& drive = drives_[i];
@@ -391,6 +400,7 @@ public:
 
     declare_torque_coupling(system_info.hardware_info);
 
+#ifdef DUATIC_COLLISION_EXISTS
     // Collision detection: needs <collision_detection><mode/> ("required", "optional", "off")
     const std::string& description = system_info.hardware_info.original_xml;
     const auto collision_params = duatic::collision::parse_collision_params(description);
@@ -433,6 +443,7 @@ public:
         RCLCPP_INFO(logger_, "The collision detection is disabled and cannot be set up: %s", detail);
       }
     }
+#endif
 
     RCLCPP_INFO_STREAM(logger_, "Done setting up drives");
     return hardware_interface::CallbackReturn::SUCCESS;
@@ -452,8 +463,11 @@ public:
 
     // And obtain the handle for the freeze/collision request interfaces
     freeze_mode_interface_ = get_command_interface_handle(get_hardware_info().name + "/freeze_mode");
+#ifdef DUATIC_COLLISION_EXISTS
     collision_request_interface_ = get_command_interface_handle(get_hardware_info().name + "/collision_request");
+#endif
 
+#ifdef DUATIC_COLLISION_EXISTS
     // Armed unless the mode is "off"; unavailable without a detector
     using CollisionState = duatic::collision::CollisionDetectionState;
     if (collision_detector_) {
@@ -464,6 +478,7 @@ public:
     } else {
       set_collision_state(CollisionState::kUnavailable);
     }
+#endif
 
     state_interface_mapping_ = create_state_interface_mapping(state_interface_pre_mapping_, *this);
     command_interface_mapping_ = create_command_interface_mapping(command_interface_pre_mapping_, *this);
@@ -482,12 +497,14 @@ public:
       }
     }
 
+#ifdef DUATIC_COLLISION_EXISTS
     // A new activation starts with the collision detection armed
     if (collision_active()) {
       set_collision_state(duatic::collision::CollisionDetectionState::kArmed, "activated");
     }
     collision_filter_active_ = false;
     collision_approaching_ = false;
+#endif
 
     // Enforce an initial read now so that the internal fields are correctly filed
     if (read(rclcpp::Time(), rclcpp::Duration(0, 0)) != hardware_interface::return_type::OK) {
@@ -503,9 +520,11 @@ public:
 
     // Now the internal fields are updated an we can update the externally exposed commands
     update_write_command_interfaces(command_interface_mapping_, *this);
+#ifdef DUATIC_COLLISION_EXISTS
     // Drop a stale request of an earlier activation
     this->set_command(collision_request_interface_,
                       static_cast<std::uint32_t>(duatic::collision::CollisionDetectionRequest::kNone), true);
+#endif
     // Explicitly handle the joint position case !
     // Otherwise the external interface will command 0
     for (std::size_t i = 0; i < drives_.size(); i++) {
@@ -517,9 +536,11 @@ public:
                                                   << " position command to:" << state_serial_kinematics_[i].position);
       position_limiters_[i].init_last_valid_position(state_serial_kinematics_[i].position);
       // TODO(firesurfer) - do the same for the velocity, acceleration and torque fields ?
+#ifdef DUATIC_COLLISION_EXISTS
       if (i < collision_q_ref_.size()) {
         collision_q_ref_[i] = state_serial_kinematics_[i].position;  // the last position command is the measured one
       }
+#endif
     }
 
     return hardware_interface::CallbackReturn::SUCCESS;
@@ -606,17 +627,23 @@ public:
       }
     }
 
+#ifdef DUATIC_COLLISION_EXISTS
     // Self-collision detection: a new collision (or an error) freezes the drives
     error_active_ |= !update_collision_detection(period.seconds());
     // A release holds commands that would bring a pair closer (before the translation)
     apply_collision_filter();
+#endif
 
     // Translated commands to coupled kinematics
     kinematics_translator::map_from_serial_to_coupled(commands_serial_kinematics_, commands_coupled_kinematics_);
 
+#ifdef DUATIC_COLLISION_EXISTS
     const bool enforced_freeze = freeze_mode_interface_->get_optional<bool>().value() ||
                                  get_collision_state() == duatic::collision::CollisionDetectionState::kFrozen ||
                                  error_active_;
+#else
+    const bool enforced_freeze = freeze_mode_interface_->get_optional<bool>().value() || error_active_;
+#endif
     // Stage all commands with the coupled
     for (std::size_t i = 0; i < drives_.size(); i++) {
       auto& drive = drives_[i];
@@ -731,6 +758,7 @@ protected:
 
   bool error_active_{ false };
 
+#ifdef DUATIC_COLLISION_EXISTS
   // Self-collision detection
   /// State interface collision_state (a CollisionDetectionState; uint32 as the interface mapping needs it)
   std::uint32_t collision_state_{ static_cast<std::uint32_t>(
@@ -759,8 +787,10 @@ protected:
   /// Command interface collision_request (a CollisionDetectionRequest): update_collision_detection() reads a request
   /// from it and consumes it
   hardware_interface::CommandInterface::SharedPtr collision_request_interface_;
+#endif
 
   // Internal methods
+#ifdef DUATIC_COLLISION_EXISTS
   duatic::collision::CollisionDetectionState get_collision_state() const
   {
     return static_cast<duatic::collision::CollisionDetectionState>(collision_state_);
@@ -1067,6 +1097,7 @@ protected:
                                   "Holding the commands: they would bring a pair closer in the collision release");
     }
   }
+#endif
 
   /**
    * @brief publish the mapping from drive torques to joint torques as read-only parameters of the hardware node, so
