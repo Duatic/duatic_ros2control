@@ -11,8 +11,7 @@
  * following disclaimer in the documentation and/or other materials provided with the distribution.
  *
  * 3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote
- * products derived from this software without  hardware_interface::CallbackReturn activate();t specific prior written
- * permission.
+ * products derived from this software without specific prior written permission.
  *
  * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
  * INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
@@ -45,8 +44,8 @@
 namespace duatic::duadrive_interface::dynamic_model
 {
 
-/*
- * Concepts specifying a suitable DynamicModel Class
+/**
+ * @brief Dynamic model that can be initialized from the hardware info and URDF.
  */
 template <class DynamicModelT>
 concept DynamicModel = requires(DynamicModelT dynamic_model,
@@ -57,8 +56,8 @@ concept DynamicModel = requires(DynamicModelT dynamic_model,
   dynamic_model.init(system_info, urdf_model);  // initialize robot model
 };
 
-/*
- * Concepts specifying a mock-suitable DynamicModel Class
+/**
+ * @brief Dynamic model that also computes accelerations for mock drives.
  */
 template <class MockDynamicModelT>
 concept MockDynamicModel = DynamicModel<MockDynamicModelT> &&
