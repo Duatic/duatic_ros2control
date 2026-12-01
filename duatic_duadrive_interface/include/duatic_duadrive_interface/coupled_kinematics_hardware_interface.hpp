@@ -25,9 +25,12 @@
 #pragma once
 
 // System
+#include <algorithm>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 #include <filesystem>
@@ -54,6 +57,8 @@
 #include <duatic_duadrive_interface/coupled_kinematics_types.hpp>
 #include <duatic_duadrive_interface/coupled_kinematics_position_limiter.hpp>
 #include <duatic_duadrive_interface/dynamic_model/dynamic_model.hpp>
+#include <duatic_hardware_interface_plugin_base/data_registry.hpp>
+#include <duatic_hardware_interface_plugin_base/hardware_interface_plugin_manager.hpp>
 
 namespace duatic::duadrive_interface
 {
@@ -76,7 +81,10 @@ public:
   static constexpr bool is_mock = is_dua_drive_interface_mock_v<DriveTypeT>;
 
 public:
-  CoupledKinematicsHardwareInterfaceBase() : logger_(rclcpp::get_logger("CoupledKinematicsHardwareInterfaceBase"))
+  CoupledKinematicsHardwareInterfaceBase()
+    : logger_(rclcpp::get_logger("CoupledKinematicsHardwareInterfaceBase"))
+    , plugins_(*this, logger_, plugin_data_, "duatic_hardware_interface_plugin_base",
+               "duatic::hardware_interface_plugins::HardwareInterfacePlugin")
   {
   }
 
@@ -90,6 +98,11 @@ public:
       const auto drive_state_interfaces = drive->get_state_interface_descriptions();
       RCLCPP_INFO_STREAM(logger_, "size: " << drive_state_interfaces.size());
       state_interfaces.insert(state_interfaces.end(), drive_state_interfaces.begin(), drive_state_interfaces.end());
+    }
+
+    // Append exported command interfaces from plugins
+    for (auto& description : plugins_.state_descriptions()) {
+      state_interfaces.emplace_back(std::move(description));
     }
 
     // More interesting is now the internal state data mapping
@@ -135,6 +148,11 @@ public:
     // Append the arm wide freeze mode field
     command_interfaces.emplace_back(
         create_interface_description<bool>(this->get_hardware_info().name, "freeze_mode", false));
+
+    // Append exported command interfaces from plugins
+    for (auto& description : plugins_.command_descriptions()) {
+      command_interfaces.emplace_back(std::move(description));
+    }
 
     for (std::size_t i = 0; i < drives_.size(); i++) {
       auto& drive = drives_[i];
@@ -359,6 +377,19 @@ public:
 
     declare_torque_coupling(system_info.hardware_info);
 
+    // Plugins and their available HWI data
+    plugin_drive_modes_.assign(drives_.size(), rsl_drive_sdk::mode::ModeEnum::Freeze);
+    plugin_brake_released_.assign(drives_.size(), 0);
+    plugin_data_.add("serial_state", std::as_const(state_serial_kinematics_));
+    plugin_data_.add("serial_command", commands_serial_kinematics_);
+    plugin_data_.add("drive_modes", std::as_const(plugin_drive_modes_));
+    plugin_data_.add("brake_released", std::as_const(plugin_brake_released_));
+    plugin_data_.add("freeze", plugin_freeze_);
+    const bool has_node = this->get_node() != nullptr;
+    if (!plugins_.on_init(has_node ? this->get_clock() : std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME))) {
+      return hardware_interface::CallbackReturn::FAILURE;
+    }
+
     RCLCPP_INFO_STREAM(logger_, "Done setting up drives");
     return hardware_interface::CallbackReturn::SUCCESS;
   }
@@ -377,6 +408,11 @@ public:
 
     // And obtain the handle for the freeze mode interface
     freeze_mode_interface_ = get_command_interface_handle(get_hardware_info().name + "/freeze_mode");
+
+    if (!plugins_.on_configure(previous_state)) {
+      RCLCPP_FATAL(logger_, "Failed to configure a hardware plugin");
+      return hardware_interface::CallbackReturn::FAILURE;
+    }
 
     state_interface_mapping_ = create_state_interface_mapping(state_interface_pre_mapping_, *this);
     command_interface_mapping_ = create_command_interface_mapping(command_interface_pre_mapping_, *this);
@@ -421,10 +457,17 @@ public:
       // TODO(firesurfer) - do the same for the velocity, acceleration and torque fields ?
     }
 
+    // Plugins
+    update_plugin_data();
+    if (!plugins_.on_activate(previous_state)) {
+      RCLCPP_FATAL(logger_, "Failed to activate a hardware plugin. Aborting startup!");
+      return hardware_interface::CallbackReturn::FAILURE;
+    }
+
     return hardware_interface::CallbackReturn::SUCCESS;
   }
 
-  hardware_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State& /*previous_state*/) override
+  hardware_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State& previous_state) override
   {
     // Allow the limiters to be re-seeded with the measured position on the next activation
     for (auto& limiter : position_limiters_) {
@@ -436,6 +479,11 @@ public:
         RCLCPP_FATAL_STREAM(logger_, "Failed to 'deactivate' drive: " << drive->get_name() << ". Aborting startup!");
         return hardware_interface::CallbackReturn::FAILURE;
       }
+    }
+    // Plugins
+    if (!plugins_.on_deactivate(previous_state)) {
+      RCLCPP_FATAL(logger_, "Failed to deactivate a hardware plugin");
+      return hardware_interface::CallbackReturn::FAILURE;
     }
     return hardware_interface::CallbackReturn::SUCCESS;
   }
@@ -484,6 +532,11 @@ public:
     // Perform the update of the exposed state interface
     update_state_interfaces(state_interface_mapping_, *this);
 
+    // Plugins
+    if (plugins_.read(time, period) == hardware_interface::return_type::ERROR) {
+      error_active_ = true;
+    }
+
     return hardware_interface::return_type::OK;
   }
   hardware_interface::return_type write(const rclcpp::Time& time, const rclcpp::Duration& period) override
@@ -504,10 +557,18 @@ public:
       }
     }
 
+    // Plugins, with the modes and brake targets of this cycle
+    update_plugin_data();
+    plugin_freeze_ = false;
+    if (plugins_.write(time, period) == hardware_interface::return_type::ERROR) {
+      error_active_ = true;
+    }
+
     // Translated commands to coupled kinematics
     kinematics_translator::map_from_serial_to_coupled(commands_serial_kinematics_, commands_coupled_kinematics_);
 
-    const bool enforced_freeze = freeze_mode_interface_->get_optional<bool>().value() || error_active_;
+    const bool enforced_freeze =
+        freeze_mode_interface_->get_optional<bool>().value() || plugin_freeze_ || error_active_;
     // Stage all commands with the coupled
     for (std::size_t i = 0; i < drives_.size(); i++) {
       auto& drive = drives_[i];
@@ -638,7 +699,26 @@ protected:
 
   [[no_unique_address]] DynamicModelT dynamic_model_;  // avoid memory overhead in the case of an empty model class
 
+  // Plugins, and what they can bind to
+  hardware_interface_plugins::DataRegistry plugin_data_;
+  hardware_interface_plugins::HardwareInterfacePluginManager plugins_;
+  std::vector<rsl_drive_sdk::mode::ModeEnum> plugin_drive_modes_;
+  /// Whether each drive has no brake or its brake is proven released (1), or not (0)
+  std::vector<int> plugin_brake_released_;
+  bool plugin_freeze_{ false };
+
   // Internal methods
+  /**
+   * @brief Update the plugin data with the current state of the hardware
+   */
+  void update_plugin_data()
+  {
+    for (std::size_t k = 0; k < drives_.size(); k++) {
+      plugin_drive_modes_[k] = drives_[k]->get_active_drive_mode();
+      plugin_brake_released_[k] = drives_[k]->get_last_state().brake_released != 0.0 ? 1 : 0;
+    }
+  }
+
   /**
    * @brief publish the mapping from drive torques to joint torques as read-only parameters of the hardware node, so
    * controllers that plan torques per drive do not need their own copy of it
@@ -702,4 +782,5 @@ protected:
   }
 };
 
+// NOLINTNEXTLINE(readability/fn_size): cpplint counts the whole class template as one function
 }  // namespace duatic::duadrive_interface
