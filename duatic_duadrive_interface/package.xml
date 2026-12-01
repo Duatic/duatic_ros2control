@@ -22,6 +22,7 @@
   <depend>duatic_ecat_interface</depend>
   <depend>duatic_message_logger</depend>
   <depend>pinocchio</depend>
+  <depend>duatic_hardware_interface_plugin_base</depend>
 
   <export>
     <build_type>ament_cmake</build_type>

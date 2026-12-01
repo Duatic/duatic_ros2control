@@ -14,6 +14,7 @@ set(PUBLIC_DEPENDENCY_TARGETS
   duatic_ecat_interface::duatic_ecat_interface
   duatic_message_logger::duatic_message_logger
   pinocchio::pinocchio
+  duatic_hardware_interface_plugin_base::duatic_hardware_interface_plugin_base
 )
 
 # Package name = target namespace; list exceptions via find_package() separately
