@@ -12,6 +12,7 @@ set(PUBLIC_DEPENDENCY_TARGETS
   Eigen3::Eigen
   rsl_drive_sdk::rsl_drive_sdk
   ecat_sdk_master::ecat_sdk_master
+  duatic_collision::duatic_collision
 )
 
 # Package name = target namespace; list exceptions via find_package() separately

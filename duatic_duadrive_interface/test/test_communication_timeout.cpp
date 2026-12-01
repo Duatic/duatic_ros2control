@@ -92,6 +92,10 @@ std::string urdf(const std::string& drive_parameter_file, const std::string& joi
          joint("joint1", drive_parameter_file, "100") +
          joint("joint2", drive_parameter_file, joint2_communication_timeout_ms) + R"(
   </ros2_control>
+  <collision_detection>
+    <mode>off</mode>
+    <margins><safety>0.02</safety><release>0.03</release></margins>
+  </collision_detection>
 </robot>
 )";
 }
