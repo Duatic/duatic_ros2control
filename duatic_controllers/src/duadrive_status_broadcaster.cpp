@@ -75,6 +75,8 @@ controller_interface::InterfaceConfiguration StatusBroadcaster::state_interface_
     config.names.emplace_back(joint + "/voltage_coil_A");
     config.names.emplace_back(joint + "/voltage_coil_B");
     config.names.emplace_back(joint + "/voltage_coil_C");
+
+    config.names.emplace_back(joint + "/brake_released");
   }
   return config;
 }
@@ -123,27 +125,49 @@ StatusBroadcaster::on_activate([[maybe_unused]] const rclcpp_lifecycle::State& p
   // first step is always clearing the interface lists
   // otherwise one gets interesting errors during reactivation
   joint_position_interfaces_.clear();
+  joint_position_interfaces_.reserve(params_.joints.size());
   joint_velocity_interfaces_.clear();
+  joint_velocity_interfaces_.reserve(params_.joints.size());
   joint_effort_interfaces_.clear();
+  joint_effort_interfaces_.reserve(params_.joints.size());
   joint_position_commanded_interfaces_.clear();
+  joint_position_commanded_interfaces_.reserve(params_.joints.size());
   joint_velocity_commanded_interfaces_.clear();
+  joint_velocity_commanded_interfaces_.reserve(params_.joints.size());
   joint_effort_commanded_interfaces_.clear();
+  joint_effort_commanded_interfaces_.reserve(params_.joints.size());
   motor_current_commanded_interfaces_.clear();
+  motor_current_commanded_interfaces_.reserve(params_.joints.size());
   joint_temperature_system_interfaces_.clear();
+  joint_temperature_system_interfaces_.reserve(params_.joints.size());
   joint_temperature_phase_a_interfaces_.clear();
+  joint_temperature_phase_a_interfaces_.reserve(params_.joints.size());
   joint_temperature_phase_b_interfaces_.clear();
+  joint_temperature_phase_b_interfaces_.reserve(params_.joints.size());
   joint_temperature_phase_c_interfaces_.clear();
+  joint_temperature_phase_c_interfaces_.reserve(params_.joints.size());
   joint_bus_voltage_interfaces_.clear();
+  joint_bus_voltage_interfaces_.reserve(params_.joints.size());
 
   joint_current_q_interfaces_.clear();
+  joint_current_q_interfaces_.reserve(params_.joints.size());
   joint_current_d_interfaces_.clear();
+  joint_current_d_interfaces_.reserve(params_.joints.size());
 
   joint_current_phase_a_interfaces_.clear();
+  joint_current_phase_a_interfaces_.reserve(params_.joints.size());
   joint_current_phase_b_interfaces_.clear();
+  joint_current_phase_b_interfaces_.reserve(params_.joints.size());
   joint_current_phase_c_interfaces_.clear();
+  joint_current_phase_c_interfaces_.reserve(params_.joints.size());
   joint_voltage_phase_a_interfaces_.clear();
+  joint_voltage_phase_a_interfaces_.reserve(params_.joints.size());
   joint_voltage_phase_b_interfaces_.clear();
+  joint_voltage_phase_b_interfaces_.reserve(params_.joints.size());
   joint_voltage_phase_c_interfaces_.clear();
+  joint_voltage_phase_c_interfaces_.reserve(params_.joints.size());
+  joint_brake_released_interfaces_.clear();
+  joint_brake_released_interfaces_.reserve(params_.joints.size());
 
   state_msg.states.clear();
   state_msg.states.resize(params_.joints.size());
@@ -254,6 +278,11 @@ StatusBroadcaster::on_activate([[maybe_unused]] const rclcpp_lifecycle::State& p
     RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered interfaces - voltage_coil_C");
     return controller_interface::CallbackReturn::FAILURE;
   }
+  if (!controller_interface::get_ordered_interfaces(state_interfaces_, params_.joints, "brake_released",
+                                                    joint_brake_released_interfaces_)) {
+    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered interfaces - brake_released");
+    return controller_interface::CallbackReturn::FAILURE;
+  }
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
@@ -320,6 +349,9 @@ controller_interface::return_type StatusBroadcaster::update(const rclcpp::Time& 
           duatic::controllers::compat::require_value(joint_voltage_phase_b_interfaces_.at(i).get());
       drive_state_msg.voltage_phase_c =
           duatic::controllers::compat::require_value(joint_voltage_phase_c_interfaces_.at(i).get());
+
+      drive_state_msg.brake_released =
+          duatic::controllers::compat::require_value(joint_brake_released_interfaces_.at(i).get()) != 0.0;
     } catch (const duatic::controllers::exceptions::MissingInterfaceValue& e) {
       RCLCPP_ERROR(get_node()->get_logger(), "Failed to read state interface values for joint '%s': %s",
                    params_.joints[i].c_str(), e.what());

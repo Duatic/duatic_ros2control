@@ -2,7 +2,7 @@
 
   <class name="duatic_controllers/GravityCompensationController"
          type="duatic::controllers::GravityCompensationController"
-         base_class_type="controller_interface::ControllerInterface">
+         base_class_type="controller_interface::ChainableControllerInterface">
     <description>
       Duatic gravity compensation controller.
     </description>
@@ -60,6 +60,13 @@
          base_class_type="controller_interface::ControllerInterface">
     <description>
       Calculate the estimated endeffector wrench from the measured torques of the drives
+    </description>
+  </class>
+  <class name="duatic_controllers/MecanumOdometryBroadcaster"
+         type="duatic::controllers::MecanumOdometryBroadcaster"
+         base_class_type="controller_interface::ControllerInterface">
+    <description>
+      Publishes mecanum wheel odometry like the mecanum_drive_controller
     </description>
   </class>
 

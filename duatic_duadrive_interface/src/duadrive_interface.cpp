@@ -27,7 +27,7 @@
 #include <filesystem>
 
 /*drive sdk*/
-#include "ethercat_sdk_master/EthercatMasterSingleton.hpp"
+#include "ecat_sdk_master/EthercatMasterSingleton.hpp"
 
 /*project*/
 #include "duatic_duadrive_interface/duadrive_interface.hpp"
@@ -207,9 +207,7 @@ hardware_interface::CallbackReturn DuaDriveInterface::activate()
   if (!drive_->setMaxMotorVelocity(maximum_motor_velocity)) {
     throw std::runtime_error("Failed to configure maximum motor velocity");
   }
-  RCLCPP_INFO_STREAM(logger_, "Maximum joint velocity: " << params_.maximum_joint_velocity << " rad/s "
-                                                         << " Maximum motor velocity: " << maximum_motor_velocity
-                                                         << " rad/s");
+  RCLCPP_INFO_STREAM(logger_, "Maximum joint velocity: " << params_.maximum_joint_velocity << " rad/s");
 
   // Maximum torque -- NOTE: this overrides any values configured in the drive config files
   const auto maximum_motor_torque = params_.maximum_joint_effort * hw_limits_gain;
@@ -320,13 +318,24 @@ hardware_interface::return_type DuaDriveInterface::read([[maybe_unused]] const r
   // This is just as a feedback for certain controllers - we cannot command acceleration to the drive
   state_.joint_acceleration_commanded = command_.joint_acceleration;
   state_.joint_torque_commanded = reading.getCommanded().getJointTorque();
-  state_.current_q_commanded = reading.getCommanded().getCurrent();
+  // The commanded block of the reading is overwritten by the host-side command in the SDK
+  // (current is never set there -> 0); use the drive-reported desired current from the state instead
+  state_.current_q_commanded = state.getDesiredCurrentQ();
   // Some control mode information
   state_.joint_freeze_mode_commanded = command_.joint_freeze_mode;
   state_.current_drive_mode = active_mode_;
   state_.current_drive_state = state.getStatusword().getStateEnum();
 
+  // Update brake release state
+  motor_travel_.update(state.getMotorPosition());
+  state_.brake_released = (!params_.has_brake || motor_travel_.span() > params_.brake_clearance) ? 1.0 : 0.0;
+
   return hardware_interface::return_type::OK;
+}
+void DuaDriveInterface::reset_brake_released()
+{
+  motor_travel_.reset();
+  state_.brake_released = params_.has_brake ? 0.0 : 1.0;
 }
 hardware_interface::return_type DuaDriveInterface::write([[maybe_unused]] const rclcpp::Time& time,
                                                          [[maybe_unused]] const rclcpp::Duration& period)

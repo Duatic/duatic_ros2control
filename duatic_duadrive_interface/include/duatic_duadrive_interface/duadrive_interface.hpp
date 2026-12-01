@@ -38,9 +38,10 @@
 #include "hardware_interface/system_interface.hpp"
 
 // sdk
-#include <ethercat_sdk_master/EthercatMasterSingleton.hpp>
+#include <ecat_sdk_master/EthercatMasterSingleton.hpp>
 #include <rsl_drive_sdk/Drive.hpp>
 
+#include "duatic_duadrive_interface/travel_range.hpp"
 #include "duatic_duadrive_interface/duadrive_utils.hpp"
 #include "duatic_duadrive_interface/duadrive_interface_base.hpp"
 
@@ -87,6 +88,10 @@ public:
    * @brief perform a single write on the drive component
    */
   hardware_interface::return_type write(const rclcpp::Time& time, const rclcpp::Duration& period) final;
+  /**
+   * @brief reset the brake release status and the motor travel seen so far
+   */
+  void reset_brake_released() final;
 
 private:
   ecat_master::EthercatMasterSingleton::Handle ecat_master_handle_;
@@ -94,6 +99,7 @@ private:
 
   rsl_drive_sdk::Statusword last_status_word_;
   rsl_drive_sdk::BrakeState current_brake_state_{ rsl_drive_sdk::BrakeState::Engaged };
+  TravelRange motor_travel_;
 
   float configured_gear_ratio_{ 0.0 };
   int current_target_brake_state{ 0 };
