@@ -81,7 +81,9 @@ hardware_interface::return_type DuaDriveInterfaceMock::write([[maybe_unused]] co
   state_.current_drive_mode = active_mode_;
   state_.current_drive_state = rsl_drive_sdk::fsm::StateEnum::ControlOp;
 
-  if (active_mode_ == rsl_drive_sdk::mode::ModeEnum::Freeze) {
+  // A frozen drive holds its position, whether the mode or the enforced freeze asks for it
+  if (active_mode_ == rsl_drive_sdk::mode::ModeEnum::Freeze || command_.joint_freeze_mode) {
+    state_.joint_velocity = 0.0;
     return hardware_interface::return_type::OK;
   }
 
