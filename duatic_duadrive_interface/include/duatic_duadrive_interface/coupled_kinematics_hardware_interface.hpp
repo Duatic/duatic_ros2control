@@ -102,6 +102,10 @@ inline constexpr double kInfinity = std::numeric_limits<double>::infinity();
  *   would bring a pair within d_r closer in the next cycle are held (apply_collision_filter()).
  * - kEnable and kRelease without a detector freeze the system. kDisable is a warning.
  *
+ * The state interfaces ``<system>/collision_pair`` (uint32) and ``<system>/collision_distance`` (double, [m]) name a
+ * pair of bodies: while frozen the one that froze the system, else the closest one within the margin checked (d_s when
+ * armed, d_r when releasing), duatic::collision::kNoCollisionPair and infinity when there is none.
+ *
  * The state interface ``<system>/collision_state`` (uint32, a duatic::collision::CollisionDetectionState) is
  * unavailable, disarmed, armed, frozen or releasing (see collision_interface.hpp). Both interfaces always exist;
  * CollisionReleaseController of duatic_advanced_controllers drives them.
@@ -134,6 +138,11 @@ public:
     state_interfaces.emplace_back(create_interface_description<std::uint32_t>(
         this->get_hardware_info().name, "collision_state",
         static_cast<std::uint32_t>(duatic::collision::CollisionDetectionState::kUnavailable)));
+    state_interfaces.emplace_back(create_interface_description<std::uint32_t>(
+        this->get_hardware_info().name, "collision_pair", duatic::collision::kNoCollisionPair));
+    // ros2_control cannot parse an infinite initial value: the first read() writes collision_distance_ in
+    state_interfaces.emplace_back(
+        create_interface_description<double>(this->get_hardware_info().name, "collision_distance", 0.0));
 #endif
 
     // More interesting is now the internal state data mapping
@@ -162,6 +171,10 @@ public:
 #ifdef DUATIC_COLLISION_EXISTS
     state_interface_pre_mapping_[get_interface_name(this->get_hardware_info().name, "collision_state")] =
         &collision_state_;
+    state_interface_pre_mapping_[get_interface_name(this->get_hardware_info().name, "collision_pair")] =
+        &collision_pair_;
+    state_interface_pre_mapping_[get_interface_name(this->get_hardware_info().name, "collision_distance")] =
+        &collision_distance_;
 #endif
 
     return state_interfaces;
@@ -516,6 +529,8 @@ public:
     }
     collision_filter_active_ = false;
     collision_approaching_ = false;
+    collision_pair_ = duatic::collision::kNoCollisionPair;
+    collision_distance_ = kInfinity;
 #endif
 
     // Enforce an initial read now so that the internal fields are correctly filed
@@ -775,6 +790,9 @@ protected:
   /// State interface collision_state (a CollisionDetectionState; uint32 as the interface mapping needs it)
   std::uint32_t collision_state_{ static_cast<std::uint32_t>(
       duatic::collision::CollisionDetectionState::kUnavailable) };
+  /// State interfaces collision_pair and collision_distance, see the class description
+  std::uint32_t collision_pair_{ duatic::collision::kNoCollisionPair };
+  double collision_distance_{ kInfinity };
   std::unique_ptr<duatic::collision::CollisionDetector> collision_detector_;
   std::string collision_mode_;             ///< "required", "optional" or "off"
   double collision_safety_margin_ = 0.0;   ///< d_s [m]
@@ -889,6 +907,7 @@ protected:
       collision_q_[k] = state_serial_kinematics_[k].position;
     }
 
+    const CollisionState state_before = get_collision_state();
     // A release that started in this cycle has just updated the pair distances
     bool release_started = false;
     switch (request) {
@@ -1017,7 +1036,28 @@ protected:
       collision_filter_active_ = false;
       collision_approaching_ = false;
     }
+    // A freeze keeps the pair that caused it; the distances are not updated while frozen
+    if (get_collision_state() != CollisionState::kFrozen || state_before != CollisionState::kFrozen) {
+      report_closest_pair();
+    }
     return true;
+  }
+
+  /// Sets collision_pair_ and collision_distance_ to the closest pair, now or in the next cycle
+  void report_closest_pair()
+  {
+    collision_pair_ = duatic::collision::kNoCollisionPair;
+    collision_distance_ = kInfinity;
+    if (!collision_active()) {
+      return;
+    }
+    for (std::size_t p = 0; p < collision_pair_distance_.size(); p++) {
+      const double distance = std::min(collision_pair_distance_[p], collision_next_pair_distance_[p]);
+      if (distance < collision_distance_) {
+        collision_pair_ = static_cast<std::uint32_t>(p);
+        collision_distance_ = distance;
+      }
+    }
   }
 
   /// Fills the pair distances now and one cycle later, and collision_approaching_. The next cycle is the worse of two
