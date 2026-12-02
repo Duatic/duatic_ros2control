@@ -88,7 +88,10 @@ std::string urdf(const std::string& drive_parameter_file, const std::string& joi
     <limit lower="-3" upper="3" effort="10" velocity="5"/>
   </joint>
   <ros2_control name="TwoJointSystem" type="system">
-    <hardware><plugin>unused</plugin></hardware>)" +
+    <hardware>
+      <plugin>unused</plugin>
+      <param name="initial_positions">[0.0, 0.0]</param>
+    </hardware>)" +
          joint("joint1", drive_parameter_file, "100") +
          joint("joint2", drive_parameter_file, joint2_communication_timeout_ms) + R"(
   </ros2_control>

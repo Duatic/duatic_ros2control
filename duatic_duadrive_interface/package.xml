@@ -18,6 +18,7 @@
   <depend>urdf</depend>
   <depend>ament_index_cpp</depend>
   <depend>eigen</depend>
+  <depend>pinocchio</depend>
   <depend>rsl_drive_sdk</depend>
   <depend>ecat_sdk_master</depend>
 

@@ -12,6 +12,7 @@ set(PUBLIC_DEPENDENCY_TARGETS
   Eigen3::Eigen
   rsl_drive_sdk::rsl_drive_sdk
   ecat_sdk_master::ecat_sdk_master
+  pinocchio::pinocchio
 )
 
 # Package name = target namespace; list exceptions via find_package() separately
@@ -25,6 +26,7 @@ endforeach()
 
 # ---- Targets --------------------------------------------------------------
 add_library(${PROJECT_NAME} SHARED
+  src/dynamic_model/pinocchio_model.cpp
   src/duadrive_interface.cpp
   src/duadrive_interface_base.cpp
   src/duadrive_interface_mock.cpp
