@@ -71,6 +71,9 @@
 
 namespace duatic::duadrive_interface
 {
+
+inline constexpr double kInfinity = std::numeric_limits<double>::infinity();
+
 /**
  * @tparam DriveTypeT - type of the actuator interface to be used - allows to inject Mock or Real hardware
  * implementations without runtime overhead
@@ -421,11 +424,12 @@ public:
       collision_detector_ = std::make_unique<duatic::collision::CollisionDetector>(std::move(*detector));
       collision_q_.assign(own_joints.size(), 0.0);
       collision_qdot_.assign(own_joints.size(), 0.0);
+      collision_qdot_measured_.assign(own_joints.size(), 0.0);
       collision_q_ref_.assign(own_joints.size(), 0.0);
       const std::size_t pairs = collision_detector_->pairs().size();
-      collision_pair_distance_.assign(pairs, std::numeric_limits<double>::infinity());
-      collision_next_pair_distance_.assign(pairs, std::numeric_limits<double>::infinity());
-      collision_retrip_limit_.assign(pairs, std::numeric_limits<double>::infinity());
+      collision_pair_distance_.assign(pairs, kInfinity);
+      collision_next_pair_distance_.assign(pairs, kInfinity);
+      collision_retrip_limit_.assign(pairs, kInfinity);
       RCLCPP_INFO(logger_, "Collision detection for %zu joints: the drives freeze below %.3f m (%s)", own_joints.size(),
                   collision_params_.safety_margin,
                   collision_params_.mode != duatic::collision::CollisionMode::kOff ? "enabled" :
@@ -471,8 +475,7 @@ public:
     // Armed unless the mode is "off"; unavailable without a detector
     using CollisionState = duatic::collision::CollisionDetectionState;
     if (collision_detector_) {
-      std::fill(collision_pair_distance_.begin(), collision_pair_distance_.end(),
-                std::numeric_limits<double>::infinity());
+      std::fill(collision_pair_distance_.begin(), collision_pair_distance_.end(), kInfinity);
       const bool enabled = collision_params_.mode != duatic::collision::CollisionMode::kOff;
       set_collision_state(enabled ? CollisionState::kArmed : CollisionState::kDisarmed, "configured");
     } else {
@@ -778,6 +781,8 @@ protected:
   static constexpr double kCollisionApproachTolerance = 1e-6;
   /// Commanded joint velocities [rad/s]
   std::vector<double> collision_qdot_;
+  /// Measured joint velocities [rad/s]: the second prediction, for motion the commands do not cause (falling, pushed)
+  std::vector<double> collision_qdot_measured_;
   /// The last applied position command (the measured position if there is none)
   std::vector<double> collision_q_ref_;
   /// A release holds approaching commands
@@ -821,8 +826,7 @@ protected:
         break;
 
       case CollisionState::kArmed:
-        std::fill(collision_retrip_limit_.begin(), collision_retrip_limit_.end(),
-                  std::numeric_limits<double>::infinity());
+        std::fill(collision_retrip_limit_.begin(), collision_retrip_limit_.end(), kInfinity);
         RCLCPP_INFO(logger_, "Collision detection armed%s", because.c_str());
         break;
 
@@ -922,7 +926,7 @@ protected:
           for (std::size_t p = 0; p < collision_pair_distance_.size(); p++) {
             collision_retrip_limit_[p] = std::isfinite(collision_pair_distance_[p]) ?
                                              collision_pair_distance_[p] - kCollisionRetripTolerance :
-                                             std::numeric_limits<double>::infinity();
+                                             kInfinity;
           }
           set_collision_state(CollisionState::kReleasing, "requested");
           release_started = true;
@@ -970,7 +974,7 @@ protected:
         for (std::size_t p = 0; p < collision_pair_distance_.size(); p++) {
           const double distance = collision_pair_distance_[p];
           if (!std::isfinite(distance)) {
-            collision_retrip_limit_[p] = std::numeric_limits<double>::infinity();
+            collision_retrip_limit_[p] = kInfinity;
             continue;
           }
           below = true;
@@ -1005,13 +1009,13 @@ protected:
     return true;
   }
 
-  /// Fills the pair distances now and one cycle later, and collision_approaching_. dt <= 0: no prediction, fail closed
+  /// Fills the pair distances now and one cycle later, and collision_approaching_. The next cycle is the worse of two
+  /// predictions: at the commanded and at the measured velocity. dt <= 0: no prediction, fail closed
   void update_pair_distances(double influence, double dt)
   {
-    // The smallest distance of each pair into ``pair_distance`` (infinity: no entry)
-    const auto collect_pair_distances = [](const duatic::collision::Detection& detection,
-                                           std::vector<double>& pair_distance) {
-      std::fill(pair_distance.begin(), pair_distance.end(), std::numeric_limits<double>::infinity());
+    // The smallest distance of each pair into ``pair_distance`` (infinity: no entry), keeping a smaller one in it
+    const auto min_pair_distances = [](const duatic::collision::Detection& detection,
+                                       std::vector<double>& pair_distance) {
       for (const auto& entry : detection.distances) {
         pair_distance[entry.pair_index] = std::min(pair_distance[entry.pair_index], entry.distance);
       }
@@ -1035,25 +1039,34 @@ protected:
             collision_qdot_[k] = 0.0;
             break;
         }
+        collision_qdot_measured_[k] = state_serial_kinematics_[k].velocity;
       }
-      const duatic::collision::PredictedDetection results =
-          collision_detector_->update(collision_q_.data(), influence, collision_qdot_.data(), dt);
-      collect_pair_distances(results.current, collision_pair_distance_);
-      collect_pair_distances(results.next, collision_next_pair_distance_);
-      // The closest points of the couples (first block): only those within the influence now count
-      const auto& now = results.current.distances;
-      const auto& next = results.next.distances;
-      for (std::size_t m = 0; m < collision_detector_->num_couples(); m++) {
-        if (std::isfinite(now[m].distance) && next[m].distance < now[m].distance - kCollisionApproachTolerance) {
-          collision_approaching_ = true;
-          break;
+      std::fill(collision_pair_distance_.begin(), collision_pair_distance_.end(), kInfinity);
+      std::fill(collision_next_pair_distance_.begin(), collision_next_pair_distance_.end(), kInfinity);
+
+      // Check we're not colliding now, and neither commanded nor measured velocities would cause collision
+      // TODO(aroberti): Passes are relatively cheap, so doing two separate passes here should be fine for now.
+      //                 But a better long-term solution should be found
+      for (const double* qdot : { collision_qdot_.data(), collision_qdot_measured_.data() }) {
+        const duatic::collision::PredictedDetection results =
+            collision_detector_->update(collision_q_.data(), influence, qdot, dt);
+        min_pair_distances(results.current, collision_pair_distance_);
+        min_pair_distances(results.next, collision_next_pair_distance_);
+        // The closest points of the couples (first block): only those within the influence now count
+        const auto& now = results.current.distances;
+        const auto& next = results.next.distances;
+        for (std::size_t m = 0; m < collision_detector_->num_couples(); m++) {
+          if (std::isfinite(now[m].distance) && next[m].distance < now[m].distance - kCollisionApproachTolerance) {
+            collision_approaching_ = true;
+            break;
+          }
         }
       }
     } else {
       RCLCPP_ERROR_STREAM_ONCE(logger_, "The period is not positive (" << dt << " s): no check of the next cycle");
-      collect_pair_distances(collision_detector_->update(collision_q_.data(), influence), collision_pair_distance_);
-      std::fill(collision_next_pair_distance_.begin(), collision_next_pair_distance_.end(),
-                std::numeric_limits<double>::infinity());
+      std::fill(collision_pair_distance_.begin(), collision_pair_distance_.end(), kInfinity);
+      min_pair_distances(collision_detector_->update(collision_q_.data(), influence), collision_pair_distance_);
+      std::fill(collision_next_pair_distance_.begin(), collision_next_pair_distance_.end(), kInfinity);
       collision_approaching_ = true;
     }
   }
