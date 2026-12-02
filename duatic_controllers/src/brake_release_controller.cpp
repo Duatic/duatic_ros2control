@@ -41,6 +41,11 @@
 #include <lifecycle_msgs/msg/state.hpp>
 #include <duatic_controllers/ros2_control_compat.hpp>
 
+#ifdef DUATIC_COLLISION_EXISTS
+#include <cstdint>
+#include <duatic_collision/collision_interface.hpp>
+#endif
+
 #include <pluginlib/class_list_macros.hpp>
 
 namespace duatic::controllers
@@ -80,6 +85,11 @@ controller_interface::InterfaceConfiguration BrakeReleaseController::command_int
     }
     config.names.emplace_back(joint + "/" + "target_brake_state");
   }
+#ifdef DUATIC_COLLISION_EXISTS
+  for (const auto& system : params_.collision_systems) {
+    config.names.emplace_back(system + "/" + "collision_request");
+  }
+#endif
   // The torque offset is chained onto the gravity compensation
   if (mode_ == Mode::Auto) {
     for (const auto& name : reference_joint_names()) {
@@ -104,6 +114,11 @@ controller_interface::InterfaceConfiguration BrakeReleaseController::state_inter
     }
     config.names.emplace_back(joint + "/" + "brake_released");
   }
+#ifdef DUATIC_COLLISION_EXISTS
+  for (const auto& system : params_.collision_systems) {
+    config.names.emplace_back(system + "/" + "collision_state");
+  }
+#endif
 
   return config;
 }
@@ -184,6 +199,13 @@ BrakeReleaseController::on_activate([[maybe_unused]] const rclcpp_lifecycle::Sta
   joint_velocity_state_interfaces_.reserve(params_.joints.size());
   brake_released_state_interfaces_.clear();
   brake_released_state_interfaces_.reserve(params_.joints.size());
+#ifdef DUATIC_COLLISION_EXISTS
+  collision_request_interfaces_.clear();
+  collision_request_interfaces_.reserve(params_.collision_systems.size());
+  collision_state_interfaces_.clear();
+  collision_state_interfaces_.reserve(params_.collision_systems.size());
+  collision_switched_off_.assign(params_.collision_systems.size(), false);
+#endif
   probes_.assign(params_.joints.size(), JointProbe{});
   joint_velocities_.assign(params_.joints.size(), 0.0);
   current_state_ = State::Init;
@@ -199,6 +221,18 @@ BrakeReleaseController::on_activate([[maybe_unused]] const rclcpp_lifecycle::Sta
     RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - target_brake_state");
     return controller_interface::CallbackReturn::FAILURE;
   }
+#ifdef DUATIC_COLLISION_EXISTS
+  if (!controller_interface::get_ordered_interfaces(command_interfaces_, params_.collision_systems, "collision_request",
+                                                    collision_request_interfaces_)) {
+    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - collision_request");
+    return controller_interface::CallbackReturn::FAILURE;
+  }
+  if (!controller_interface::get_ordered_interfaces(state_interfaces_, params_.collision_systems, "collision_state",
+                                                    collision_state_interfaces_)) {
+    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered state interfaces - collision_state");
+    return controller_interface::CallbackReturn::FAILURE;
+  }
+#endif
 
   if (mode_ == Mode::Auto) {
     if (!controller_interface::get_ordered_interfaces(
@@ -262,6 +296,13 @@ BrakeReleaseController::on_activate([[maybe_unused]] const rclcpp_lifecycle::Sta
     }
   }
 
+#ifdef DUATIC_COLLISION_EXISTS
+  // Last, so that a failed activation does not leave the collision detection off
+  if (!disable_collision_detection()) {
+    return controller_interface::CallbackReturn::FAILURE;
+  }
+#endif
+
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
@@ -280,6 +321,9 @@ BrakeReleaseController::on_deactivate([[maybe_unused]] const rclcpp_lifecycle::S
     }
   }
   hold_brakes();
+#ifdef DUATIC_COLLISION_EXISTS
+  restore_collision_detection();
+#endif
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
@@ -424,6 +468,66 @@ void BrakeReleaseController::hold_brake(std::size_t index)
                         "Failed to put brake into 'holding' state for: " << interface.get_name());
   }
 }
+
+#ifdef DUATIC_COLLISION_EXISTS
+bool BrakeReleaseController::disable_collision_detection()
+{
+  using duatic::collision::CollisionDetectionRequest;
+  using duatic::collision::CollisionDetectionState;
+  // Read all first, so that nothing is switched off if a state is unknown
+  std::vector<bool> enabled(collision_state_interfaces_.size());
+  for (std::size_t i = 0; i < collision_state_interfaces_.size(); i++) {
+    const auto state = collision_state_interfaces_.at(i).get().get_optional<std::uint32_t>();
+    if (!state) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to read the collision state of '%s'",
+                   params_.collision_systems[i].c_str());
+      return false;
+    }
+    // Armed, frozen and releasing: on. Disarmed: off already. Unavailable: nothing to switch
+    enabled[i] = *state == static_cast<std::uint32_t>(CollisionDetectionState::kArmed) ||
+                 *state == static_cast<std::uint32_t>(CollisionDetectionState::kFrozen) ||
+                 *state == static_cast<std::uint32_t>(CollisionDetectionState::kReleasing);
+  }
+  for (std::size_t i = 0; i < collision_request_interfaces_.size(); i++) {
+    if (!enabled[i]) {
+      continue;
+    }
+    // Also ends a collision freeze, so the sweep can move the motors
+    if (collision_request_interfaces_.at(i).get().set_value(
+            static_cast<std::uint32_t>(CollisionDetectionRequest::kDisable))) {
+      collision_switched_off_[i] = true;
+      RCLCPP_INFO(get_node()->get_logger(), "Collision detection of '%s' switched off during the brake release",
+                  params_.collision_systems[i].c_str());
+    } else {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to switch off the collision detection of '%s'",
+                   params_.collision_systems[i].c_str());
+      // The ones switched off before are switched on again
+      restore_collision_detection();
+      return false;
+    }
+  }
+  return true;
+}
+
+void BrakeReleaseController::restore_collision_detection()
+{
+  for (std::size_t i = 0; i < collision_request_interfaces_.size(); i++) {
+    if (!collision_switched_off_[i]) {
+      continue;
+    }
+    // Armed again (a collision that is still there freezes the drives in the next cycle)
+    if (collision_request_interfaces_.at(i).get().set_value(
+            static_cast<std::uint32_t>(duatic::collision::CollisionDetectionRequest::kEnable))) {
+      RCLCPP_INFO(get_node()->get_logger(), "Collision detection of '%s' switched on again",
+                  params_.collision_systems[i].c_str());
+    } else {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to switch on the collision detection of '%s' again",
+                   params_.collision_systems[i].c_str());
+    }
+    collision_switched_off_[i] = false;
+  }
+}
+#endif
 
 void BrakeReleaseController::command_joint(std::size_t index, double position)
 {

@@ -44,6 +44,16 @@ foreach(dep IN LISTS BUILD_DEPENDENCIES PUBLIC_DEPENDENCIES PRIVATE_DEPENDENCIES
   find_package(${dep} REQUIRED)
 endforeach()
 
+# Optional: the BrakeReleaseController switches the self-collision detection off while it runs. The source detects it with
+# __has_include
+find_package(duatic_collision QUIET)
+if(duatic_collision_FOUND)
+  list(APPEND PRIVATE_DEPENDENCY_TARGETS duatic_collision::duatic_collision)
+  list(APPEND PRIVATE_DEPENDENCIES duatic_collision)
+else()
+  message(WARNING "duatic_collision not found: the BrakeReleaseController cannot switch the collision detection")
+endif()
+
 # ---- Targets --------------------------------------------------------------
 # Generate code from parameter description yaml files
 set(PARAMETER_TARGETS
@@ -132,6 +142,9 @@ if(BUILD_TESTING)
     ${PROJECT_NAME}
     lifecycle_msgs::lifecycle_msgs
   )
+  if(duatic_collision_FOUND)
+    target_link_libraries(test_brake_release_controller duatic_collision::duatic_collision)
+  endif()
 
   ament_add_ros_isolated_gtest(test_mecanum_odometry_broadcaster
     test/test_mecanum_odometry_broadcaster.cpp

@@ -966,10 +966,10 @@ protected:
       {
         // A pair freezes again below its limit (the largest distance since the release, minus a tolerance, follows
         // outward motion); pairs above d_r have none: they freeze below d_s. Armed again when none is below d_r
-        bool below = false;
         if (!release_started) {  // else already updated above
           update_pair_distances(collision_params_.release_margin, dt);
         }
+        bool rearm = true;
         bool retrip = false;
         for (std::size_t p = 0; p < collision_pair_distance_.size(); p++) {
           const double distance = collision_pair_distance_[p];
@@ -977,7 +977,7 @@ protected:
             collision_retrip_limit_[p] = kInfinity;
             continue;
           }
-          below = true;
+          rearm = false;
           if (std::isinf(collision_retrip_limit_[p])) {
             retrip = retrip || distance < collision_params_.safety_margin;
           } else if (distance < collision_retrip_limit_[p]) {
@@ -988,7 +988,7 @@ protected:
         }
         if (retrip) {
           set_collision_state(CollisionState::kFrozen, "a pair got closer during the release");
-        } else if (!below) {
+        } else if (rearm) {
           set_collision_state(CollisionState::kArmed, "released: all pairs are farther apart than the release "
                                                       "distance");
         }
