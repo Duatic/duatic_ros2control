@@ -56,6 +56,7 @@
 // collision detection (freezes the drives when two bodies of the robot get too close)
 #if __has_include(<duatic_collision/collision_detector.hpp>)
 #define DUATIC_COLLISION_EXISTS
+#include <variant>
 #include <duatic_collision/collision_detector.hpp>
 #include <duatic_collision/collision_interface.hpp>
 #endif
@@ -96,7 +97,7 @@ inline constexpr double kInfinity = std::numeric_limits<double>::infinity();
  * - A value that is not a CollisionDetectionRequest freezes the system (like a drive error, until the next configure).
  * - kEnable / kDisable switch the check. Disabling ends a freeze too.
  * - kRelease (in kFrozen or kDisarmed) starts the release: only outward motion. Pairs below the release distance d_r
- *   (``release_margin`` >= d_s) trip again when they fall below the largest distance they had since (minus a
+ *   (d_r = d_s + the release offset) trip again when they fall below the largest distance they had since (minus a
  *   tolerance), the others as usual. It re-arms when all pairs are above d_r. Position and velocity commands that
  *   would bring a pair within d_r closer in the next cycle are held (apply_collision_filter()).
  * - kEnable and kRelease without a detector freeze the system. kDisable is a warning.
@@ -404,15 +405,25 @@ public:
     declare_torque_coupling(system_info.hardware_info);
 
 #ifdef DUATIC_COLLISION_EXISTS
-    // Collision detection: needs <collision_detection><mode/> ("required", "optional", "off")
+    // Collision detection: read required parameters
     const std::string& description = system_info.hardware_info.original_xml;
-    const auto collision_params = duatic::collision::parse_collision_params(description);
-    if (!collision_params.has_value()) {
+    using duatic::collision::double_param;
+    using duatic::collision::greater_than;
+    using duatic::collision::one_of;
+    using duatic::collision::string_param;
+    const auto values = duatic::collision::parse_collision_params(
+        description, { string_param("hardware_interface/mode", one_of({ "required", "optional", "off" })),
+                       double_param("hardware_interface/safety_margin", greater_than(0.0)),
+                       double_param("hardware_interface/release_margin_offset", greater_than(0.0)) });
+    if (!values.has_value()) {
       RCLCPP_FATAL(logger_, "Cannot read the collision detection settings: %s",
-                   duatic::collision::to_string(collision_params.error()));
+                   duatic::collision::to_string(values.error()));
       return hardware_interface::CallbackReturn::FAILURE;
     }
-    collision_params_ = *collision_params;
+    collision_mode_ = std::get<std::string>((*values)->at("hardware_interface/mode"));
+    collision_safety_margin_ = std::get<double>((*values)->at("hardware_interface/safety_margin"));
+    collision_release_margin_ = collision_safety_margin_ + std::get<double>((*values)->at("hardware_interface/"
+                                                                                          "release_margin_offset"));
 
     // This system can only measure its own joints
     std::vector<std::string> own_joints;
@@ -431,17 +442,15 @@ public:
       collision_next_pair_distance_.assign(pairs, kInfinity);
       collision_retrip_limit_.assign(pairs, kInfinity);
       RCLCPP_INFO(logger_, "Collision detection for %zu joints: the drives freeze below %.3f m (%s)", own_joints.size(),
-                  collision_params_.safety_margin,
-                  collision_params_.mode != duatic::collision::CollisionMode::kOff ? "enabled" :
-                                                                                     "disabled, can be enabled at "
-                                                                                     "runtime");
+                  collision_safety_margin_,
+                  collision_mode_ != "off" ? "enabled" : "disabled, can be enabled at runtime");
     } else {
       const char* detail = duatic::collision::to_string(detector.error());
-      if (collision_params_.mode == duatic::collision::CollisionMode::kRequired) {
+      if (collision_mode_ == "required") {
         RCLCPP_FATAL(logger_, "Cannot set up the collision detection (mode required): %s", detail);
         return hardware_interface::CallbackReturn::FAILURE;
       }
-      if (collision_params_.mode == duatic::collision::CollisionMode::kOptional) {
+      if (collision_mode_ == "optional") {
         RCLCPP_WARN(logger_, "Running without collision detection (mode optional), it cannot be set up: %s", detail);
       } else {
         RCLCPP_INFO(logger_, "The collision detection is disabled and cannot be set up: %s", detail);
@@ -476,7 +485,7 @@ public:
     using CollisionState = duatic::collision::CollisionDetectionState;
     if (collision_detector_) {
       std::fill(collision_pair_distance_.begin(), collision_pair_distance_.end(), kInfinity);
-      const bool enabled = collision_params_.mode != duatic::collision::CollisionMode::kOff;
+      const bool enabled = collision_mode_ != "off";
       set_collision_state(enabled ? CollisionState::kArmed : CollisionState::kDisarmed, "configured");
     } else {
       set_collision_state(CollisionState::kUnavailable);
@@ -767,8 +776,10 @@ protected:
   std::uint32_t collision_state_{ static_cast<std::uint32_t>(
       duatic::collision::CollisionDetectionState::kUnavailable) };
   std::unique_ptr<duatic::collision::CollisionDetector> collision_detector_;
-  duatic::collision::CollisionParams collision_params_;  ///< d_s (safety_margin) and d_r (release_margin)
-  std::vector<double> collision_q_;  ///< Measured positions of the joints of this system (the q of the detector)
+  std::string collision_mode_;             ///< "required", "optional" or "off"
+  double collision_safety_margin_ = 0.0;   ///< d_s [m]
+  double collision_release_margin_ = 0.0;  ///< d_r [m]: a release is over only when all pairs are farther apart
+  std::vector<double> collision_q_;        ///< Measured positions of the joints of this system (the q of the detector)
   /// Per pair: its smallest distance (infinity: beyond the influence)
   std::vector<double> collision_pair_distance_;
   /// The same one cycle later (infinity without a period)
@@ -921,7 +932,7 @@ protected:
           for (std::size_t k = 0; k < collision_q_ref_.size(); k++) {
             collision_q_ref_[k] = state_serial_kinematics_[k].position;
           }
-          update_pair_distances(collision_params_.release_margin, dt);
+          update_pair_distances(collision_release_margin_, dt);
           // Pairs below d_r: their distance (minus the tolerance) is the retrip limit
           for (std::size_t p = 0; p < collision_pair_distance_.size(); p++) {
             collision_retrip_limit_[p] = std::isfinite(collision_pair_distance_[p]) ?
@@ -939,7 +950,7 @@ protected:
       case CollisionState::kArmed:
       {
         // A pair within d_s freezes, now or next cycle
-        update_pair_distances(collision_params_.safety_margin, dt);
+        update_pair_distances(collision_safety_margin_, dt);
         // Freezes if any pair has a distance; returns whether it did
         const auto freeze_if_colliding = [&](const std::vector<double>& pair_distance, const char* when) {
           std::string names;
@@ -967,7 +978,7 @@ protected:
         // A pair freezes again below its limit (the largest distance since the release, minus a tolerance, follows
         // outward motion); pairs above d_r have none: they freeze below d_s. Armed again when none is below d_r
         if (!release_started) {  // else already updated above
-          update_pair_distances(collision_params_.release_margin, dt);
+          update_pair_distances(collision_release_margin_, dt);
         }
         bool rearm = true;
         bool retrip = false;
@@ -979,7 +990,7 @@ protected:
           }
           rearm = false;
           if (std::isinf(collision_retrip_limit_[p])) {
-            retrip = retrip || distance < collision_params_.safety_margin;
+            retrip = retrip || distance < collision_safety_margin_;
           } else if (distance < collision_retrip_limit_[p]) {
             retrip = true;
           } else {
