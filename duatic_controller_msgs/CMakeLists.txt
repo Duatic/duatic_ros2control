@@ -27,6 +27,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/GravityCompensationControllerStatus.msg"
   "msg/PoseTarget.msg"
   "msg/MultiPoseTarget.msg"
+  "msg/CollisionState.msg"
+  "msg/CollisionStates.msg"
   DEPENDENCIES ${MSG_DEPENDENCIES}
 )
 

@@ -81,6 +81,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_travel_range
     ${PROJECT_NAME}
   )
+  ament_add_gtest(test_collision_pairs
+    test/test_collision_pairs.cpp
+  )
+  target_link_libraries(test_collision_pairs
+    ${PROJECT_NAME}
+  )
   ament_add_gtest(test_communication_timeout
     test/test_communication_timeout.cpp
   )
