@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>duatic_hardware_interface_plugin_base</name>
+  <version>0.0.1</version>
+  <description>Plugins for ros2_control hardware interfaces: the plugin base class, the data registry that a hardware interface offers to its plugins, and the manager that loads them with pluginlib</description>
+  <license>BSD-3-Clause</license>
+  <author email="aroberti@duatic.com">Arturo Roberti</author>
+  <maintainer email="aroberti@duatic.com">Arturo Roberti</maintainer>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>hardware_interface</depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_lifecycle</depend>
+  <depend>pluginlib</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
