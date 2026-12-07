@@ -291,6 +291,7 @@ public:
           .maximum_joint_effort = 0.0,
           .maximum_joint_velocity = 0.0,
           .communication_timeout = communication_timeout,
+          .continuous_joint = urdf_joint->type == urdf::Joint::CONTINUOUS,
       });
     }
 
@@ -386,6 +387,8 @@ public:
   on_activate([[maybe_unused]] const rclcpp_lifecycle::State& previous_state) override
   {
     for (auto& drive : drives_) {
+      // The initial read below seeds the position jump check
+      drive->reset_joint_position_reference();
       // Call activate for each drive and propagate errors if necessary
       // We currently treat every error that can happen in this stage as fatal
       if (drive->activate() != hardware_interface::CallbackReturn::SUCCESS) {
@@ -442,6 +445,8 @@ public:
 
   hardware_interface::return_type read(const rclcpp::Time& time, const rclcpp::Duration& period) override
   {
+    // Every drive that jumps in the cycle that freezes the system is logged, later jumps are not
+    const bool was_frozen = error_active_;
     // TODO(firesurfer) - replace with std::views::zip (or own implementation) when available
     for (std::size_t i = 0; i < drives_.size(); i++) {
       auto& drive = drives_[i];
@@ -475,6 +480,18 @@ public:
         RCLCPP_ERROR_STREAM_ONCE(logger_, "Drive: " << drive->get_name()
                                                     << " reports a communication timeout. Freezing the system");
         error_active_ = true;
+      }
+      // A mock drive jumps to a commanded position, so only real readings are checked
+      if constexpr (!is_mock) {
+        if (const auto jump = drive->check_joint_position_jump()) {
+          if (!was_frozen) {
+            RCLCPP_ERROR_STREAM(logger_, "Drive: " << drive->get_name() << " joint position jumped from "
+                                                   << jump->previous_position << " to " << jump->position
+                                                   << " rad within " << jump->dt << " s, limit " << jump->limit
+                                                   << " rad. Freezing the system");
+          }
+          error_active_ = true;
+        }
       }
     }
 
