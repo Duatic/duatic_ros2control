@@ -8,7 +8,9 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <numbers>  // NOLINT(build/include_order)
 #include <string>
 
 #include <hardware_interface/component_parser.hpp>
@@ -22,7 +24,66 @@
 namespace
 {
 using duatic::duadrive_interface::CoupledKinematicsHardwareInterfaceBase;
+using duatic::duadrive_interface::DuaDriveInterfaceBase;
 using duatic::duadrive_interface::DuaDriveInterfaceMock;
+using duatic::duadrive_interface::DuaDriveInterfaceParameters;
+using std::chrono::milliseconds;
+using std::chrono::system_clock;
+
+/**
+ * @brief a drive without hardware whose readings the test sets, checked like a real drive
+ */
+class FakeDrive : public DuaDriveInterfaceBase
+{
+public:
+  using DuaDriveInterfaceBase::DuaDriveInterfaceBase;
+  using UniquePtr = std::unique_ptr<FakeDrive>;
+
+  /**
+   * @brief store the parameters and set up the interface descriptions
+   */
+  hardware_interface::CallbackReturn init(const DuaDriveInterfaceParameters& params) override
+  {
+    params_ = params;
+    generate_state_interface_descriptions();
+    generate_command_interface_desriptions();
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
+
+  /**
+   * @brief stand in for a reading the bus delivered at the given stamp
+   */
+  void receive(const double position, const system_clock::time_point stamp)
+  {
+    state_.joint_position = position;
+    last_reading_update_ = stamp;
+  }
+};
+
+/**
+ * @brief create a fake drive limited to 5 rad/s, which allows 0.03 rad of change for readings 1 ms apart
+ */
+FakeDrive::UniquePtr fake_drive(const bool continuous_joint = false)
+{
+  auto drive = std::make_unique<FakeDrive>(rclcpp::get_logger("test_joint_position_jump"));
+  DuaDriveInterfaceParameters params{};
+  params.joint_name = "joint";
+  params.maximum_joint_velocity = 5.0;
+  params.continuous_joint = continuous_joint;
+  drive->init(params);
+  return drive;
+}
+
+class TwoFakeDriveSystem
+  : public CoupledKinematicsHardwareInterfaceBase<FakeDrive,
+                                                  duatic::duadrive_interface::kinematics::InvariantKinematicsMapping<2>>
+{
+public:
+  FakeDrive& drive(const std::size_t index)
+  {
+    return *drives_.at(index);
+  }
+};
 
 class InspectableMockDrive : public DuaDriveInterfaceMock
 {
@@ -132,6 +193,18 @@ protected:
     return params;
   }
 
+  /**
+   * @brief initialise, export and configure a system whose drives use a 100 ms communication timeout
+   */
+  template <typename SystemT>
+  void configure(SystemT& system)
+  {
+    ASSERT_EQ(system.init(params_with_joint2_timeout("100")), hardware_interface::CallbackReturn::SUCCESS);
+    system.on_export_state_interfaces();
+    system.on_export_command_interfaces();
+    ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State()), hardware_interface::CallbackReturn::SUCCESS);
+  }
+
   std::filesystem::path drive_parameter_file_;
 };
 }  // namespace
@@ -155,4 +228,173 @@ TEST_F(CommunicationTimeoutTest, NonPositiveTimeoutFailsInit)
     EXPECT_EQ(system.init(params_with_joint2_timeout(timeout_ms)), hardware_interface::CallbackReturn::FAILURE)
         << timeout_ms;
   }
+}
+
+TEST(JointPositionJump, FirstReadingIsNotChecked)
+{
+  auto drive = fake_drive();
+  const auto t0 = system_clock::now();
+  drive->receive(100.0, t0);
+  EXPECT_FALSE(drive->check_joint_position_jump());
+
+  drive->reset_joint_position_reference();
+  drive->receive(-50.0, t0 + milliseconds(1));
+  EXPECT_FALSE(drive->check_joint_position_jump());
+  drive->receive(-50.01, t0 + milliseconds(2));
+  EXPECT_FALSE(drive->check_joint_position_jump());
+}
+
+TEST(JointPositionJump, MoveAtTheVelocityLimitIsPlausible)
+{
+  auto drive = fake_drive();
+  const auto t0 = system_clock::now();
+  for (int ms = 0; ms <= 100; ms++) {
+    drive->receive(0.005 * ms, t0 + milliseconds(ms));
+    EXPECT_FALSE(drive->check_joint_position_jump()) << ms;
+    // The controller can read again before the bus delivers a new reading
+    EXPECT_FALSE(drive->check_joint_position_jump()) << ms;
+  }
+}
+
+TEST(JointPositionJump, StepAfterAReadingGapIsPlausible)
+{
+  auto drive = fake_drive();
+  const auto t0 = system_clock::now();
+  drive->receive(0.0, t0);
+  ASSERT_FALSE(drive->check_joint_position_jump());
+  // 50 ms of skipped reads at 5 rad/s
+  drive->receive(0.25, t0 + milliseconds(50));
+  EXPECT_FALSE(drive->check_joint_position_jump());
+}
+
+TEST(JointPositionJump, SameStepWithoutAGapIsAJump)
+{
+  auto drive = fake_drive();
+  const auto t0 = system_clock::now();
+  drive->receive(0.0, t0);
+  ASSERT_FALSE(drive->check_joint_position_jump());
+  drive->receive(0.25, t0 + milliseconds(1));
+  EXPECT_TRUE(drive->check_joint_position_jump());
+}
+
+TEST(JointPositionJump, ReadingFromAnotherDriveIsAJump)
+{
+  auto drive = fake_drive();
+  const auto t0 = system_clock::now();
+  drive->receive(0.30, t0);
+  ASSERT_FALSE(drive->check_joint_position_jump());
+
+  drive->receive(-2.94, t0 + milliseconds(1));
+  const auto jump = drive->check_joint_position_jump();
+  ASSERT_TRUE(jump);
+  EXPECT_DOUBLE_EQ(jump->previous_position, 0.30);
+  EXPECT_DOUBLE_EQ(jump->position, -2.94);
+  EXPECT_DOUBLE_EQ(jump->dt, 0.001);
+  EXPECT_DOUBLE_EQ(jump->limit, 0.03);
+
+  // The jump is measured against the last plausible reading, not the implausible one
+  drive->receive(-2.94, t0 + milliseconds(2));
+  EXPECT_TRUE(drive->check_joint_position_jump());
+  drive->receive(0.30, t0 + milliseconds(3));
+  EXPECT_FALSE(drive->check_joint_position_jump());
+}
+
+TEST(JointPositionJump, FullTurnOfARevoluteJointIsAJump)
+{
+  auto drive = fake_drive();
+  const auto t0 = system_clock::now();
+  drive->receive(0.30, t0);
+  ASSERT_FALSE(drive->check_joint_position_jump());
+  drive->receive(0.30 + 2.0 * std::numbers::pi, t0 + milliseconds(1));
+  EXPECT_TRUE(drive->check_joint_position_jump());
+}
+
+TEST(JointPositionJump, ContinuousJointMayWrapAround)
+{
+  auto wheel = fake_drive(true);
+  const auto t0 = system_clock::now();
+  wheel->receive(3.14, t0);
+  ASSERT_FALSE(wheel->check_joint_position_jump());
+  wheel->receive(-3.14, t0 + milliseconds(1));
+  EXPECT_FALSE(wheel->check_joint_position_jump());
+  wheel->receive(-3.14 + 4.0 * std::numbers::pi + 0.005, t0 + milliseconds(2));
+  EXPECT_FALSE(wheel->check_joint_position_jump());
+  wheel->receive(1.0, t0 + milliseconds(3));
+  EXPECT_TRUE(wheel->check_joint_position_jump());
+}
+
+TEST(JointPositionJump, NanPositionIsAJump)
+{
+  auto drive = fake_drive();
+  const auto t0 = system_clock::now();
+  drive->receive(0.30, t0);
+  ASSERT_FALSE(drive->check_joint_position_jump());
+  drive->receive(std::numeric_limits<double>::quiet_NaN(), t0 + milliseconds(1));
+  EXPECT_TRUE(drive->check_joint_position_jump());
+}
+
+TEST(JointPositionJump, ClockStepBackwardsIsNotAJump)
+{
+  auto drive = fake_drive();
+  const auto t0 = system_clock::now();
+  drive->receive(0.30, t0);
+  ASSERT_FALSE(drive->check_joint_position_jump());
+  drive->receive(0.305, t0 - std::chrono::seconds(1));
+  EXPECT_FALSE(drive->check_joint_position_jump());
+}
+
+using JointPositionJumpSystemTest = CommunicationTimeoutTest;
+
+TEST_F(JointPositionJumpSystemTest, JumpOfOneDriveFreezesAllDrives)
+{
+  TwoFakeDriveSystem system;
+  ASSERT_NO_FATAL_FAILURE(configure(system));
+
+  const auto t0 = system_clock::now();
+  system.drive(0).receive(0.30, t0);
+  system.drive(1).receive(1.0, t0);
+  ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State()), hardware_interface::CallbackReturn::SUCCESS);
+  ASSERT_EQ(system.write(rclcpp::Time(), rclcpp::Duration(0, 0)), hardware_interface::return_type::OK);
+  EXPECT_FALSE(system.drive(0).get_last_command().joint_freeze_mode);
+  EXPECT_FALSE(system.drive(1).get_last_command().joint_freeze_mode);
+
+  // Stamped now, so that only the jump and not a communication timeout can freeze the system
+  const auto t1 = system_clock::now();
+  system.drive(0).receive(-2.94, t1);
+  system.drive(1).receive(1.0, t1);
+  ASSERT_EQ(system.read(rclcpp::Time(), rclcpp::Duration(0, 0)), hardware_interface::return_type::OK);
+  ASSERT_EQ(system.write(rclcpp::Time(), rclcpp::Duration(0, 0)), hardware_interface::return_type::OK);
+  EXPECT_TRUE(system.drive(0).get_last_command().joint_freeze_mode);
+  EXPECT_TRUE(system.drive(1).get_last_command().joint_freeze_mode);
+}
+
+TEST_F(JointPositionJumpSystemTest, FirstReadingAfterActivationIsNotChecked)
+{
+  TwoFakeDriveSystem system;
+  ASSERT_NO_FATAL_FAILURE(configure(system));
+
+  const auto t0 = system_clock::now();
+  system.drive(0).receive(0.30, t0);
+  system.drive(1).receive(1.0, t0);
+  ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State()), hardware_interface::CallbackReturn::SUCCESS);
+  ASSERT_EQ(system.on_deactivate(rclcpp_lifecycle::State()), hardware_interface::CallbackReturn::SUCCESS);
+
+  // The joint moved while the system was inactive
+  system.drive(0).receive(2.0, t0 + milliseconds(1));
+  ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State()), hardware_interface::CallbackReturn::SUCCESS);
+  ASSERT_EQ(system.write(rclcpp::Time(), rclcpp::Duration(0, 0)), hardware_interface::return_type::OK);
+  EXPECT_FALSE(system.drive(0).get_last_command().joint_freeze_mode);
+}
+
+TEST_F(JointPositionJumpSystemTest, MockDrivesAreNotChecked)
+{
+  TwoDriveSystem system;
+  ASSERT_NO_FATAL_FAILURE(configure(system));
+  ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State()), hardware_interface::CallbackReturn::SUCCESS);
+
+  // A mock drive in position control jumps straight to its command
+  system.drive(0).enforce_position(2.5);
+  ASSERT_EQ(system.read(rclcpp::Time(), rclcpp::Duration(0, 0)), hardware_interface::return_type::OK);
+  ASSERT_EQ(system.write(rclcpp::Time(), rclcpp::Duration(0, 0)), hardware_interface::return_type::OK);
+  EXPECT_FALSE(system.drive(0).get_last_command().joint_freeze_mode);
 }

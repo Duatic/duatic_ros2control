@@ -23,6 +23,10 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <algorithm>
+#include <cmath>
+#include <numbers>  // NOLINT(build/include_order)
+
 #include "duatic_duadrive_interface/duadrive_interface_base.hpp"
 #include "duatic_duadrive_interface/interface_utils.hpp"
 
@@ -38,6 +42,33 @@ DuaDriveInterfaceBase::~DuaDriveInterfaceBase()
 const std::string& DuaDriveInterfaceBase::get_name() const
 {
   return params_.joint_name;
+}
+
+std::optional<JointPositionJump> DuaDriveInterfaceBase::check_joint_position_jump()
+{
+  const PositionReading reading{ state_.joint_position, last_reading_update_ };
+  if (!plausible_reading_) {
+    plausible_reading_ = reading;
+    return std::nullopt;
+  }
+
+  // A system clock step backwards must not turn the limit negative
+  const auto elapsed = std::max(reading.stamp - plausible_reading_->stamp, std::chrono::system_clock::duration::zero());
+  const double dt = std::chrono::duration<double>(elapsed).count();
+  const double tolerance = std::chrono::duration<double>(position_jump_stamp_tolerance).count();
+  const double limit = position_jump_velocity_gain * params_.maximum_joint_velocity * (dt + tolerance);
+
+  double change = reading.position - plausible_reading_->position;
+  // A continuous joint may report its position wrapped to a single turn, any other joint must not wrap
+  if (params_.continuous_joint) {
+    change = std::remainder(change, 2.0 * std::numbers::pi);
+  }
+  // Negated so that a NaN position counts as a jump
+  if (!(std::abs(change) <= limit)) {
+    return JointPositionJump{ plausible_reading_->position, reading.position, dt, limit };
+  }
+  plausible_reading_ = reading;
+  return std::nullopt;
 }
 
 void DuaDriveInterfaceBase::generate_state_interface_descriptions()

@@ -26,8 +26,10 @@
 #pragma once
 
 // System
+#include <chrono>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <thread>
@@ -46,6 +48,10 @@ namespace duatic::duadrive_interface
 {
 // Factor by which we extend the HW limits so that what an application uses as limit is a bit scaled for the drives
 constexpr double hw_limits_gain = 1.01;  // default scale = 1%
+// Factor on the maximum joint velocity that a reading may move the joint at before it counts as a position jump
+constexpr double position_jump_velocity_gain = 2.0;
+// Time added to the interval between two reading stamps, covering stamp jitter and position noise
+constexpr std::chrono::milliseconds position_jump_stamp_tolerance{ 2 };
 
 struct DuaDriveInterfaceParameters
 {
@@ -60,6 +66,21 @@ struct DuaDriveInterfaceParameters
   double maximum_joint_velocity{};
   // interval after which we assume there is a communication issue
   std::chrono::milliseconds communication_timeout{ 100 };
+  // the drive's joint is continuous, so its position is only meaningful modulo a full turn (assumes the joint is not
+  // coupled to others)
+  bool continuous_joint{ false };
+};
+/**
+ * @brief a joint position reading that moved further from the previous plausible one than the velocity limit allows
+ */
+struct JointPositionJump
+{
+  double previous_position{};
+  double position{};
+  // time between the stamps of the two readings in [s]
+  double dt{};
+  // largest plausible position change in [rad] for this dt
+  double limit{};
 };
 struct DuaDriveInterfaceInfo
 {
@@ -231,6 +252,21 @@ public:
   {
     return std::chrono::system_clock::now() - last_reading_update_ > params_.communication_timeout;
   };
+  /**
+   * @brief compare the joint position of the latest reading with the previous plausible one
+   * @return the jump if the joint moved further than its velocity limit allows in the time between the two reading
+   * stamps, nothing otherwise
+   * @note positions of a continuous joint are compared modulo a full turn, so a reading that wraps around is not a jump
+   * @note the first call after construction or reset_joint_position_reference() only records the reading
+   */
+  std::optional<JointPositionJump> check_joint_position_jump();
+  /**
+   * @brief forget the previous plausible reading, so that the next check accepts any position
+   */
+  void reset_joint_position_reference()
+  {
+    plausible_reading_.reset();
+  }
 
 protected:
   rclcpp::Logger logger_;
@@ -242,6 +278,14 @@ protected:
   DuaDriveInterfaceInfo drive_info_;
 
   std::chrono::system_clock::time_point last_reading_update_;
+
+  struct PositionReading
+  {
+    double position;
+    std::chrono::system_clock::time_point stamp;
+  };
+  // Reference for the position jump check, empty until the first reading after a reset
+  std::optional<PositionReading> plausible_reading_;
 
   rsl_drive_sdk::mode::ModeEnum active_mode_{ rsl_drive_sdk::mode::ModeEnum::Freeze };
   rsl_drive_sdk::mode::ModeEnum previous_mode_{ rsl_drive_sdk::mode::ModeEnum::JointPositionVelocityTorquePidGains };
