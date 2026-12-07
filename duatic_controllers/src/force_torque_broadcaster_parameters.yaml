@@ -1,19 +1,54 @@
 force_torque_broadcaster:
-  joints:
+  topic_prefix:
+    type: string
+    default_value: ""
+    description: "Prefix to all topics. If empty, the controller name is used."
+  sensor_wrench_suffix:
+    type: string
+    default_value: "wrench"
+    description: "Suffix of the topics publishing the sensor wrenches."
+
+  reference_frame:
+    type: string
+    default_value: "base_link"
+    description: "Frame all sensor wrenches react against."
+    validation:
+      not_empty<>: []
+  sensor_names:
     type: string_array
     default_value: []
-    description: "Names of joints used by the controller"
+    description: "Names of the virtual sensors, used as topic names."
     validation:
-      unique<>: null
-  endeffector_frame:
-    type: string
-    default_value: "/flange"
-    description: "Name of the virtual endeffector frame"
+      unique<>: []
+      not_empty<>: []
+  sensors:
+    __map_sensor_names:
+      sensor_frame:
+        type: string
+        default_value: ""
+        description: "Frame the virtual sensor is attached to."
+        validation:
+          not_empty<>: []
+      sensor_pose:
+        position:
+          type: double_array
+          default_value: [0.0, 0.0, 0.0]
+          description: "Sensor position offset in sensor_frame [m]."
+          validation:
+            fixed_size<>: [3]
+        orientation:
+          type: double_array
+          default_value: [0.0, 0.0, 0.0]
+          description: "Sensor orientation offset in sensor_frame as roll, pitch, yaw [rad]."
+          validation:
+            fixed_size<>: [3]
+
+  # old params
   lambda_regularization:
     type: double
-    default_value:  0.0001
+    default_value: 0.0001
     description: "Regularization parameter for solving for the wrench"
   use_svd_solver:
     type: bool
     default_value: false
-    description: "Use the SVD solver strategy for the wrech instead of the  DLS approach"
+    description: "Use the SVD solver strategy for the wrench instead of the DLS approach"
