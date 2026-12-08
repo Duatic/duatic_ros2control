@@ -35,6 +35,7 @@
 #include <vector>
 
 #include <Eigen/Geometry>  // NOLINT(build/include_order)
+#include <duatic_controller_msgs/msg/measured_torques.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <hardware_interface/handle.hpp>
 #include <hardware_interface/loaned_state_interface.hpp>
@@ -48,6 +49,7 @@ namespace
 constexpr char kControllerName[] = "ftb";
 constexpr char kWrenchType[] = "geometry_msgs/msg/WrenchStamped";
 constexpr char kPoseType[] = "geometry_msgs/msg/PoseStamped";
+constexpr char kTorquesType[] = "duatic_controller_msgs/msg/MeasuredTorques";
 
 // A torso carrying two single joint arms
 constexpr char kUrdf[] = R"(<?xml version="1.0"?>
@@ -57,7 +59,7 @@ constexpr char kUrdf[] = R"(<?xml version="1.0"?>
     <inertial><mass value="1.0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
   </link>
   <link name="left_flange">
-    <inertial><mass value="1.0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
+    <inertial><mass value="1.0"/><origin xyz="0 0 0.1"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
   </link>
   <link name="right_flange">
     <inertial><mass value="1.0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
@@ -139,7 +141,7 @@ protected:
   duatic::controllers::ForceTorqueBroadcaster controller_;
 };
 
-TEST_F(ForceTorqueBroadcasterConfigureTest, PublishesWrenchAndPoseTopicsPerSensorUnderTheControllerName)
+TEST_F(ForceTorqueBroadcasterConfigureTest, PublishesSensorAndExternalTorqueTopicsUnderTheControllerName)
 {
   init(kTwoSensors);
   ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
@@ -152,6 +154,8 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, PublishesWrenchAndPoseTopicsPerSenso
     EXPECT_EQ(wait_for_publishers(topic, 1), 1u) << topic;
     EXPECT_EQ(topic_types(topic), std::vector<std::string>{ kPoseType }) << topic;
   }
+  EXPECT_EQ(wait_for_publishers("/ftb/external_torques", 1), 1u);
+  EXPECT_EQ(topic_types("/ftb/external_torques"), std::vector<std::string>{ kTorquesType });
 }
 
 TEST_F(ForceTorqueBroadcasterConfigureTest, UsesTopicPrefixAndSuffix)
@@ -160,18 +164,20 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, UsesTopicPrefixAndSuffix)
   parameters.emplace_back("topic_prefix", "virtual");
   parameters.emplace_back("sensor_wrench_suffix", "force");
   parameters.emplace_back("sensor_pose_suffix", "frame");
+  parameters.emplace_back("external_torques_suffix", "torques");
   init(parameters);
   ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 
-  for (const std::string topic :
-       { "/virtual/left/force", "/virtual/right/force", "/virtual/left/frame", "/virtual/right/frame" }) {
+  for (const std::string topic : { "/virtual/left/force", "/virtual/right/force", "/virtual/left/frame",
+                                   "/virtual/right/frame", "/virtual/torques" }) {
     EXPECT_EQ(wait_for_publishers(topic, 1), 1u) << topic;
   }
   EXPECT_EQ(wait_for_publishers("/ftb/left/wrench", 0), 0u);
   EXPECT_EQ(wait_for_publishers("/ftb/left/pose", 0), 0u);
+  EXPECT_EQ(wait_for_publishers("/ftb/external_torques", 0), 0u);
 }
 
-TEST_F(ForceTorqueBroadcasterConfigureTest, ZeroTopicFrequencyCreatesNoPoseTopics)
+TEST_F(ForceTorqueBroadcasterConfigureTest, ZeroTopicFrequencyCreatesNoPoseAndTorqueTopics)
 {
   std::vector<rclcpp::Parameter> parameters = kTwoSensors;
   parameters.emplace_back("topic_pub_frequency", 0.0);
@@ -181,6 +187,7 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, ZeroTopicFrequencyCreatesNoPoseTopic
   EXPECT_EQ(wait_for_publishers("/ftb/left/wrench", 1), 1u);
   EXPECT_EQ(wait_for_publishers("/ftb/left/pose", 0), 0u);
   EXPECT_EQ(wait_for_publishers("/ftb/right/pose", 0), 0u);
+  EXPECT_EQ(wait_for_publishers("/ftb/external_torques", 0), 0u);
 }
 
 TEST_F(ForceTorqueBroadcasterConfigureTest, CleanupRemovesTheTopics)
@@ -238,7 +245,7 @@ std::vector<rclcpp::Parameter> sensor_parameters(const std::string& reference_fr
 }
 }  // namespace
 
-TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsOfAllModelJoints)
+TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsAndEffortsOfAllModelJoints)
 {
   init(sensor_parameters("torso", { "left_flange" }));
   ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
@@ -246,7 +253,8 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsOfAllModelJoints)
   const controller_interface::InterfaceConfiguration config = controller_.state_interface_configuration();
   EXPECT_EQ(config.type, controller_interface::interface_configuration_type::INDIVIDUAL);
   EXPECT_EQ(config.names,
-            (std::vector<std::string>{ "torso_joint/position", "left_joint/position", "right_joint/position" }));
+            (std::vector<std::string>{ "torso_joint/position", "left_joint/position", "right_joint/position",
+                                       "torso_joint/effort", "left_joint/effort", "right_joint/effort" }));
 }
 
 TEST_F(ForceTorqueBroadcasterConfigureTest, FailsWithoutJointBetweenReferenceAndSensor)
@@ -287,34 +295,38 @@ protected:
     ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
   }
 
-  /// @brief Sets the position the hardware reports for a joint.
-  void set_position(const std::string& joint, const double position)
+  /**
+   * @brief Sets the value the hardware reports for a joint state interface.
+   * @param interface Interface name, e.g. position or effort.
+   */
+  void set_state(const std::string& joint, const std::string& interface, const double value)
   {
-    for (const hardware_interface::StateInterface::SharedPtr& interface : state_storage_) {
-      if (interface->get_name() == joint + "/position") {
-        ASSERT_TRUE(interface->set_value(position));
+    for (const hardware_interface::StateInterface::SharedPtr& state : state_storage_) {
+      if (state->get_name() == joint + "/" + interface) {
+        ASSERT_TRUE(state->set_value(value));
         return;
       }
     }
-    FAIL() << "Position state interface not claimed: " << joint;
+    FAIL() << "State interface not claimed: " << joint << "/" << interface;
   }
 
   /**
-   * @brief Runs updates until a pose stamped by one of them arrives on the topic.
+   * @brief Runs updates until a message stamped by one of them arrives on the topic.
+   * @tparam Msg Message type with a header.
    * @return The first such message, or nothing if none arrived within 5 s.
    */
-  std::optional<geometry_msgs::msg::PoseStamped> receive_pose(const std::string& topic)
+  template <typename Msg>
+  std::optional<Msg> receive(const std::string& topic)
   {
-    const rclcpp::Node::SharedPtr listener = std::make_shared<rclcpp::Node>("pose_listener");
+    const rclcpp::Node::SharedPtr listener = std::make_shared<rclcpp::Node>("listener");
     const rclcpp::Time since = controller_.get_node()->now();
-    std::optional<geometry_msgs::msg::PoseStamped> received;
-    const rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr subscription =
-        listener->create_subscription<geometry_msgs::msg::PoseStamped>(
-            topic, rclcpp::SystemDefaultsQoS(), [&received, &since](const geometry_msgs::msg::PoseStamped& msg) {
-              if (!received && (rclcpp::Time(msg.header.stamp, RCL_ROS_TIME) >= since)) {
-                received = msg;
-              }
-            });
+    std::optional<Msg> received;
+    const typename rclcpp::Subscription<Msg>::SharedPtr subscription =
+        listener->create_subscription<Msg>(topic, rclcpp::SystemDefaultsQoS(), [&received, &since](const Msg& msg) {
+          if (!received && (rclcpp::Time(msg.header.stamp, RCL_ROS_TIME) >= since)) {
+            received = msg;
+          }
+        });
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!received && (std::chrono::steady_clock::now() < deadline)) {
       EXPECT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(0.01)),
@@ -353,10 +365,10 @@ TEST_F(ForceTorqueBroadcasterPublishTest, PublishesSensorPoseRelativeToTheBase)
       { "sensors.left.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
   });
   constexpr double kQuarterTurn = 0.5 * std::numbers::pi;
-  set_position("torso_joint", kQuarterTurn);
-  set_position("left_joint", kQuarterTurn);
+  set_state("torso_joint", "position", kQuarterTurn);
+  set_state("left_joint", "position", kQuarterTurn);
 
-  const std::optional<geometry_msgs::msg::PoseStamped> msg = receive_pose("/ftb/left/pose");
+  const std::optional<geometry_msgs::msg::PoseStamped> msg = receive<geometry_msgs::msg::PoseStamped>("/ftb/left/pose");
   ASSERT_TRUE(msg);
   // flange at Rz * (0, 0.2, 0), the offset turned by Rz * Ry onto +y
   const Eigen::Quaterniond orientation = Eigen::Quaterniond(Eigen::AngleAxisd(kQuarterTurn, Eigen::Vector3d::UnitZ())) *
@@ -372,11 +384,32 @@ TEST_F(ForceTorqueBroadcasterPublishTest, PublishesSensorPoseRelativeToAnotherAr
       { "sensors.right.sensor_frame", "right_flange" },
   });
   // the torso moves both arms alike and must not change the relative pose
-  set_position("torso_joint", 1.0);
-  set_position("right_joint", 0.5 * std::numbers::pi);
+  set_state("torso_joint", "position", 1.0);
+  set_state("right_joint", "position", 0.5 * std::numbers::pi);
 
-  const std::optional<geometry_msgs::msg::PoseStamped> msg = receive_pose("/ftb/right/pose");
+  const std::optional<geometry_msgs::msg::PoseStamped> msg = receive<geometry_msgs::msg::PoseStamped>("/ftb/right/"
+                                                                                                      "pose");
   ASSERT_TRUE(msg);
   expect_pose(*msg, "left_flange", Eigen::Vector3d(0.0, -0.4, 0.0),
               Eigen::Quaterniond(Eigen::AngleAxisd(0.5 * std::numbers::pi, Eigen::Vector3d::UnitY())));
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, PublishesExternalTorques)
+{
+  activate(kTwoSensors);
+  // the left flange mass then sits 0.1 m along +x of its joint, gravity pulls it about +y
+  set_state("left_joint", "position", 0.5 * std::numbers::pi);
+  set_state("torso_joint", "effort", 1.0);
+  set_state("left_joint", "effort", 2.0);
+  set_state("right_joint", "effort", 3.0);
+
+  const std::optional<duatic_controller_msgs::msg::MeasuredTorques> msg =
+      receive<duatic_controller_msgs::msg::MeasuredTorques>("/ftb/external_torques");
+  ASSERT_TRUE(msg);
+  EXPECT_EQ(msg->joints, (std::vector<std::string>{ "torso_joint", "left_joint", "right_joint" }));
+  ASSERT_EQ(msg->torques.size(), 3u);
+  // external torques are gravity minus measured
+  EXPECT_NEAR(msg->torques[0], -1.0, 1e-9);
+  EXPECT_NEAR(msg->torques[1], -2.0 - 1.0 * 9.81 * 0.1, 1e-9);
+  EXPECT_NEAR(msg->torques[2], -3.0, 1e-9);
 }

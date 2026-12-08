@@ -10,7 +10,11 @@ force_torque_broadcaster:
   sensor_wrench_suffix:
     type: string
     default_value: "wrench"
-    description: "Suffix of the topics publishing the sensor wrenches acting on the sensor point, in reference_frame axes."
+    description: "Suffix of the topics publishing the wrenches applied from outside at the sensor point, in reference_frame axes."
+  external_torques_suffix:
+    type: string
+    default_value: "external_torques"
+    description: "Suffix of the topic publishing the externally injected joint torques."
   topic_pub_frequency:
     type: double
     default_value: 100.0

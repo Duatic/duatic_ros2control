@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <controller_interface/controller_interface.hpp>
+#include <duatic_controller_msgs/msg/measured_torques.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 
@@ -72,6 +73,8 @@ private:
 /**
  * @brief Estimates the wrenches of virtual sensors that react against a common reference frame.
  *
+ * Wrenches and joint torques are those applied to the robot from outside, not the actuator reactions.
+ *
  * Gravity compensates with the full robot model; only joints between reference and sensor frames carry wrenches.
  */
 class ForceTorqueBroadcaster : public controller_interface::ControllerInterface
@@ -88,7 +91,7 @@ public:
 
   /**
    * @copydoc controller_interface::ControllerInterfaceBase::state_interface_configuration
-   * @note Position interfaces of all model joints, in model order.
+   * @note Position, then effort interfaces of all model joints, each in model order.
    */
   controller_interface::InterfaceConfiguration state_interface_configuration() const override;
 
@@ -103,7 +106,8 @@ public:
 
   /**
    * @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_configure
-   * @note Fails if a frame is unknown, a sensor has no joint to the reference frame, or a joint is not 1-DOF.
+   * @note Fails if a frame is unknown, a sensor has no joint to the reference frame, or a joint is not 1-DOF with
+   *       a single position, e.g. a continuous joint.
    */
   controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State& previous_state) override;
 
@@ -117,6 +121,7 @@ public:
   controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State& previous_state) override;
 
 private:
+  using MeasuredTorques = duatic_controller_msgs::msg::MeasuredTorques;
   using PoseStamped = geometry_msgs::msg::PoseStamped;
   using WrenchStamped = geometry_msgs::msg::WrenchStamped;
 
@@ -137,7 +142,7 @@ private:
 
     rclcpp::Publisher<WrenchStamped>::SharedPtr wrench_pub;
     realtime_tools::RealtimePublisher<WrenchStamped>::UniquePtr wrench_pub_realtime;
-    WrenchStamped wrench_msg;  // torque about the sensor point, reference_frame axes, frame_id set in on_configure()
+    WrenchStamped wrench_msg;  // applied from outside, torque about the sensor point, reference_frame axes
 
     rclcpp::Publisher<PoseStamped>::SharedPtr pose_pub;  // none if topic_pub_frequency is 0
     realtime_tools::RealtimePublisher<PoseStamped>::UniquePtr pose_pub_realtime;
@@ -151,16 +156,19 @@ private:
   pinocchio::FrameIndex reference_frame_idx_ = 0;
   pinocchio::JointIndex wrench_root_ = 0;  // deepest joint shared by all sensor chains, or the universe
 
+  rclcpp::Publisher<MeasuredTorques>::SharedPtr external_torques_pub_;  // none if topic_pub_frequency is 0
+  realtime_tools::RealtimePublisher<MeasuredTorques>::UniquePtr external_torques_pub_realtime_;
+  MeasuredTorques external_torques_msg_;  // joint names set in on_configure()
+
   // topic publication timing
   rclcpp::Duration topics_pub_period_{ 0, 0 };  // zero if disabled
   rclcpp::Time topics_pub_next_time_{ 0, 0, RCL_ROS_TIME };
 
-  Eigen::VectorXd q_neutral_;
-  Eigen::VectorXd joint_positions_;  // one per joint, in model order
-  Eigen::VectorXd q_;                // configuration of joint_positions_
+  Eigen::VectorXd q_;    // measured joint positions
+  Eigen::VectorXd tau_;  // measured joint torques, after compensate_dynamics() the torques applied from outside
 
   /**
-   * @brief Reads the joint positions and updates q_.
+   * @brief Reads the joint positions into q_ and the joint torques into tau_.
    * @throws duatic::controllers::exceptions::MissingInterfaceValue if a state interface has no value.
    */
   void read_states();
@@ -168,10 +176,19 @@ private:
   /// @brief Updates the joint and frame placements of robot_data_ from q_.
   void update_model();
 
+  /// @brief Turns the measured tau_ into the torques applied from outside, gravity at q_ minus measured.
+  void compensate_dynamics();
+
   /**
    * @brief Publishes the sensor frame poses relative to reference_frame.
    * @param stamp Header stamp of the published messages.
    */
   void publish_poses(const rclcpp::Time& stamp);
+
+  /**
+   * @brief Publishes tau_ as the external torques.
+   * @param stamp Header stamp of the published message.
+   */
+  void publish_external_torques(const rclcpp::Time& stamp);
 };
 }  // namespace duatic::controllers
