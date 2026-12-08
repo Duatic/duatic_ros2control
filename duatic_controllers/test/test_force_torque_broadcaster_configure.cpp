@@ -273,12 +273,18 @@ protected:
   }
 
   /**
-   * @brief Configures and activates the broadcaster with all joint positions at zero.
+   * @brief Initializes, configures and activates the broadcaster with all joint states at zero.
    * @param parameters Node parameter overrides applied at init.
    */
   void activate(const std::vector<rclcpp::Parameter>& parameters)
   {
     init(parameters);
+    configure_and_activate();
+  }
+
+  /// @brief Configures and activates the initialized broadcaster with all joint states at zero.
+  void configure_and_activate()
+  {
     ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
     std::vector<hardware_interface::LoanedStateInterface> state_loans;
     for (const std::string& full_name : controller_.state_interface_configuration().names) {
@@ -412,4 +418,21 @@ TEST_F(ForceTorqueBroadcasterPublishTest, PublishesExternalTorques)
   EXPECT_NEAR(msg->torques[0], -1.0, 1e-9);
   EXPECT_NEAR(msg->torques[1], -2.0 - 1.0 * 9.81 * 0.1, 1e-9);
   EXPECT_NEAR(msg->torques[2], -3.0, 1e-9);
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, RunsWithIntrospectionAcrossReconfiguration)
+{
+  std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+  parameters.emplace_back("enable_introspection", true);
+  init(parameters);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+
+  // configuring again registers the resized q_ and tau_ anew
+  configure_and_activate();
+  set_state("left_joint", "effort", 2.0);
+  const std::optional<duatic_controller_msgs::msg::MeasuredTorques> msg =
+      receive<duatic_controller_msgs::msg::MeasuredTorques>("/ftb/external_torques");
+  ASSERT_TRUE(msg);
+  EXPECT_NEAR(msg->torques[1], -2.0, 1e-9);
 }

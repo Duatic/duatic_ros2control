@@ -115,6 +115,8 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
 {
   // the sensors reference params_, which the update below replaces
   sensors_.clear();
+  // an error transition skips on_cleanup(); unregister with the previous params_, before they get replaced
+  unregister_introspection();
 
   // update parameters
   try {
@@ -285,12 +287,16 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     }
   }
 
+  // if enabled: registered introspection last, as q_ and tau_ must not be resized afterwards
+  register_introspection();
+
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
 controller_interface::CallbackReturn
 ForceTorqueBroadcaster::on_cleanup([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
+  unregister_introspection();
   sensors_.clear();  // including their publishers
   external_torques_pub_realtime_.reset();
   external_torques_pub_.reset();
@@ -323,6 +329,33 @@ controller_interface::return_type ForceTorqueBroadcaster::update(const rclcpp::T
   }
 
   return controller_interface::return_type::OK;
+}
+
+void ForceTorqueBroadcaster::register_introspection()
+{
+  if (!params_->enable_introspection) {
+    return;
+  }
+  RCLCPP_INFO(get_node()->get_logger(), "Configuring ROS2control Introspection for joint positions and torques.");
+  for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
+    const Eigen::Index idx = static_cast<Eigen::Index>(j) - 1;
+    REGISTER_ROS2_CONTROL_INTROSPECTION("q_" + robot_model_.names[j], &q_[idx]);
+    REGISTER_ROS2_CONTROL_INTROSPECTION("tau_" + robot_model_.names[j], &tau_[idx]);
+  }
+}
+
+void ForceTorqueBroadcaster::unregister_introspection()
+{
+  if (!params_->enable_introspection) {
+    return;
+  }
+  RCLCPP_DEBUG(get_node()->get_logger(), "Unconfiguring ROS2control Introspection.");
+  // BUGFIX IN ROS2CONTROL ! UNREGISTER_ROS2_CONTROL_INTROSPECTION uses DEFAULT_REGISTRY_KEY unqualified
+  using hardware_interface::DEFAULT_REGISTRY_KEY;
+  for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
+    UNREGISTER_ROS2_CONTROL_INTROSPECTION("q_" + robot_model_.names[j]);
+    UNREGISTER_ROS2_CONTROL_INTROSPECTION("tau_" + robot_model_.names[j]);
+  }
 }
 
 void ForceTorqueBroadcaster::read_states()

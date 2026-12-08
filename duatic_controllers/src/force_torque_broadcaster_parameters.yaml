@@ -50,6 +50,11 @@ force_torque_broadcaster:
         validation:
           fixed_size<>: [3]
 
+  enable_introspection:
+    type: bool
+    default_value: true
+    description: "If true, enables ros2control introspection of the joint positions and external torques."
+
   # old params
   lambda_regularization:
     type: double

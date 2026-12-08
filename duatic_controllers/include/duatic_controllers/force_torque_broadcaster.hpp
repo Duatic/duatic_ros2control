@@ -167,6 +167,12 @@ private:
   Eigen::VectorXd q_;    // measured joint positions
   Eigen::VectorXd tau_;  // measured joint torques, after compensate_dynamics() the torques applied from outside
 
+  /// @brief Registers q_ and tau_ per joint for ros2_control introspection.
+  void register_introspection();
+
+  /// @brief Unregisters q_ and tau_ from ros2_control introspection, if enabled in params_.
+  void unregister_introspection();
+
   /**
    * @brief Reads the joint positions into q_ and the joint torques into tau_.
    * @throws duatic::controllers::exceptions::MissingInterfaceValue if a state interface has no value.
