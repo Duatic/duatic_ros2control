@@ -6,12 +6,16 @@ force_torque_broadcaster:
   sensor_wrench_suffix:
     type: string
     default_value: "wrench"
-    description: "Suffix of the topics publishing the sensor wrenches."
+    description: "Suffix of the topics publishing the sensor wrenches (local, reference-aligned)."
+  sensor_pose_suffix:
+    type: string
+    default_value: "pose"
+    description: "Suffix of the topics publishing the sensor poses in reference frame."
 
   reference_frame:
     type: string
     default_value: "base_link"
-    description: "Frame all sensor wrenches react against."
+    description: "Frame all sensor wrenches react against and are expressed in."
     validation:
       not_empty<>: []
   sensor_names:
@@ -29,19 +33,12 @@ force_torque_broadcaster:
         description: "Frame the virtual sensor is attached to."
         validation:
           not_empty<>: []
-      sensor_pose:
-        position:
-          type: double_array
-          default_value: [0.0, 0.0, 0.0]
-          description: "Sensor position offset in sensor_frame [m]."
-          validation:
-            fixed_size<>: [3]
-        orientation:
-          type: double_array
-          default_value: [0.0, 0.0, 0.0]
-          description: "Sensor orientation offset in sensor_frame as roll, pitch, yaw [rad]."
-          validation:
-            fixed_size<>: [3]
+      sensor_position:
+        type: double_array
+        default_value: [0.0, 0.0, 0.0]
+        description: "Sensor position in sensor_frame in x, y, z [m]."
+        validation:
+          fixed_size<>: [3]
 
   # old params
   lambda_regularization:

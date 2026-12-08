@@ -116,6 +116,14 @@ if(BUILD_TESTING)
     ${PROJECT_NAME}
   )
 
+  ament_add_ros_isolated_gtest(test_force_torque_broadcaster_configure
+    test/test_force_torque_broadcaster_configure.cpp
+  )
+  target_link_libraries(test_force_torque_broadcaster_configure
+    ${PROJECT_NAME}
+    lifecycle_msgs::lifecycle_msgs
+  )
+
   ament_add_ros_isolated_gtest(test_controller_activation
     test/test_controller_activation.cpp
   )

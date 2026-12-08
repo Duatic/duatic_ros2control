@@ -29,6 +29,8 @@
 #include <lifecycle_msgs/msg/state.hpp>
 #include <duatic_controllers/ros2_control_compat.hpp>
 
+#include "pluginlib/class_list_macros.hpp"
+
 namespace duatic::controllers
 {
 
@@ -365,7 +367,5 @@ controller_interface::return_type StatusBroadcaster::update(const rclcpp::Time& 
   return controller_interface::return_type::OK;
 }
 }  // namespace duatic::controllers
-
-#include "pluginlib/class_list_macros.hpp"
 
 PLUGINLIB_EXPORT_CLASS(duatic::controllers::StatusBroadcaster, controller_interface::ControllerInterface)

@@ -24,17 +24,12 @@
 
 #pragma once
 
-#include <string>
-#include <unordered_map>
-#include <vector>
 #include <memory>
+#include <vector>
 
 #include <controller_interface/controller_interface.hpp>
-#include <hardware_interface/loaned_command_interface.hpp>
-#include <hardware_interface/loaned_state_interface.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
-#include <duatic_controller_msgs/msg/measured_torques.hpp>
-#include <std_srvs/srv/trigger.hpp>
 
 // ROS2
 #include <realtime_tools/realtime_publisher.hpp>
@@ -42,14 +37,11 @@
 #include <Eigen/SVD>  // NOLINT(build/include_order)
 
 // Pinocchio
-#include <pinocchio/algorithm/compute-all-terms.hpp>
-#include <pinocchio/algorithm/kinematics.hpp>
-#include <pinocchio/algorithm/rnea.hpp>
-#include <pinocchio/parsers/urdf.hpp>
+#include <pinocchio/multibody/data.hpp>
+#include <pinocchio/multibody/model.hpp>
 
 // Project
 #include <duatic_controllers/force_torque_broadcaster_parameters.hpp>
-#include <duatic_controllers/interface_utils.hpp>
 
 namespace duatic::controllers
 {
@@ -77,63 +69,105 @@ private:
   Eigen::JacobiSVD<Eigen::MatrixXd> svd_;
 };
 
+/**
+ * @brief Estimates the wrenches of virtual sensors that react against a common reference frame.
+ *
+ * Gravity compensates with the full robot model; only joints between reference and sensor frames carry wrenches.
+ */
 class ForceTorqueBroadcaster : public controller_interface::ControllerInterface
 {
 public:
+  /// @brief Creates the broadcaster with default parameters.
   ForceTorqueBroadcaster();
+
+  /**
+   * @copydoc controller_interface::ControllerInterfaceBase::command_interface_configuration
+   * @note None.
+   */
   controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+
+  /**
+   * @copydoc controller_interface::ControllerInterfaceBase::state_interface_configuration
+   * @note Position interfaces of all model joints, in model order.
+   */
   controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+
+  /**
+   * @copydoc controller_interface::ControllerInterfaceBase::update
+   * @throws duatic::controllers::exceptions::MissingInterfaceValue if a state interface has no value.
+   */
   controller_interface::return_type update(const rclcpp::Time& time, const rclcpp::Duration& period) override;
+
+  /// @copydoc controller_interface::ControllerInterfaceBase::on_init
   controller_interface::CallbackReturn on_init() override;
+
+  /**
+   * @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_configure
+   * @note Fails if a frame is unknown, a sensor has no joint to the reference frame, or a joint is not 1-DOF.
+   */
   controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State& previous_state) override;
-  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State& previous_state) override;
-  controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State& previous_state) override;
+
+  /// @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_cleanup
   controller_interface::CallbackReturn on_cleanup(const rclcpp_lifecycle::State& previous_state) override;
-  controller_interface::CallbackReturn on_error(const rclcpp_lifecycle::State& previous_state) override;
-  controller_interface::CallbackReturn on_shutdown(const rclcpp_lifecycle::State& previous_state) override;
+
+  /**
+   * @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_activate
+   * @throws duatic::controllers::exceptions::MissingInterfaceValue if a state interface has no value.
+   */
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State& previous_state) override;
 
 private:
-  // Access to controller parameters via generate_parameter_library
-  std::unique_ptr<force_torque_broadcaster::ParamListener> param_listener_;
-  force_torque_broadcaster::Params params_;
-
-  pinocchio::Model pinocchio_model_;
-  pinocchio::Data pinocchio_data_;
-  pinocchio::FrameIndex frame_index_;
-
-  std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> joint_effort_state_interfaces_;
-  std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> joint_position_state_interfaces_;
-  std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> joint_velocity_state_interfaces_;
-  std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> joint_acceleration_state_interfaces_;
-  std::atomic_bool active_{ false };
-
+  using PoseStamped = geometry_msgs::msg::PoseStamped;
   using WrenchStamped = geometry_msgs::msg::WrenchStamped;
-  using WrenchStampedPublisher = realtime_tools::RealtimePublisher<WrenchStamped>;
-  rclcpp::Publisher<WrenchStamped>::SharedPtr wrench_pub_;
-  std::unique_ptr<WrenchStampedPublisher> wrench_pub_rt_;
 
-  using MeasuredTorques = duatic_controller_msgs::msg::MeasuredTorques;
-  using MeasuredTorquesPublisher = realtime_tools::RealtimePublisher<MeasuredTorques>;
-  rclcpp::Publisher<MeasuredTorques>::SharedPtr external_torques_pub_;
-  std::unique_ptr<MeasuredTorquesPublisher> external_torques_pub__rt_;
+  std::unique_ptr<force_torque_broadcaster::ParamListener> param_listener_;
+  std::shared_ptr<force_torque_broadcaster::Params> params_;
 
-  WrenchStamped wrench_msg_;
-  WrenchStamped wrench_raw_msg_;
-  WrenchStamped wrench_offset_;
-  MeasuredTorques torques_msg_;
+  /// @brief Configuration and output of a virtual sensor.
+  struct Sensor
+  {
+    /// @brief Creates a sensor without frame and publisher.
+    explicit Sensor(const force_torque_broadcaster::Params::Sensors::MapSensorNames& sensor_params)
+      : params(sensor_params)
+    {
+    }
 
-  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr zero_service_;
+    const force_torque_broadcaster::Params::Sensors::MapSensorNames& params;  // entry of params_'s sensor map
+    pinocchio::FrameIndex sensor_frame_idx = 0;  // added frame at the sensor_position offset of sensor_frame
 
-  std::vector<pinocchio::JointIndex> joint_indices_;
+    rclcpp::Publisher<WrenchStamped>::SharedPtr wrench_pub;
+    realtime_tools::RealtimePublisher<WrenchStamped>::UniquePtr wrench_pub_realtime;
+    WrenchStamped wrench_msg;  // expressed in reference_frame, frame_id set in on_configure()
 
-  // Sized in on_configure so that update() does not allocate
-  Eigen::VectorXd q_;
-  Eigen::VectorXd v_;
-  Eigen::VectorXd a_;
-  Eigen::VectorXd torque_meas_;
-  Eigen::VectorXd tau_ext_;
-  WrenchSolver::Jacobian J_;
-  WrenchSolver::Wrench wrench_;
-  WrenchSolver wrench_solver_;
+    rclcpp::Publisher<PoseStamped>::SharedPtr pose_pub;
+    realtime_tools::RealtimePublisher<PoseStamped>::UniquePtr pose_pub_realtime;
+    PoseStamped pose_msg;  // relative to reference_frame, frame_id set in on_configure()
+  };
+
+  std::vector<Sensor> sensors_;  // in sensor_names order, set at on_configure
+
+  pinocchio::Model robot_model_;
+  pinocchio::Data robot_data_;
+  pinocchio::FrameIndex reference_frame_idx_ = 0;
+  pinocchio::JointIndex wrench_root_ = 0;  // deepest joint shared by all sensor chains, or the universe
+
+  Eigen::VectorXd q_neutral_;
+  Eigen::VectorXd joint_positions_;  // one per joint, in model order
+  Eigen::VectorXd q_;                // configuration of joint_positions_
+
+  /**
+   * @brief Reads the joint positions and updates q_.
+   * @throws duatic::controllers::exceptions::MissingInterfaceValue if a state interface has no value.
+   */
+  void read_states();
+
+  /// @brief Updates the joint and frame placements of robot_data_ from q_.
+  void update_model();
+
+  /**
+   * @brief Publishes the sensor frame poses relative to reference_frame.
+   * @param stamp Header stamp of the published messages.
+   */
+  void publish_poses(const rclcpp::Time& stamp);
 };
 }  // namespace duatic::controllers
