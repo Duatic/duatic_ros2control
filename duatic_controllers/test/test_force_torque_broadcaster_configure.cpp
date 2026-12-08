@@ -171,6 +171,18 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, UsesTopicPrefixAndSuffix)
   EXPECT_EQ(wait_for_publishers("/ftb/left/pose", 0), 0u);
 }
 
+TEST_F(ForceTorqueBroadcasterConfigureTest, ZeroTopicFrequencyCreatesNoPoseTopics)
+{
+  std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+  parameters.emplace_back("topic_pub_frequency", 0.0);
+  init(parameters);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  EXPECT_EQ(wait_for_publishers("/ftb/left/wrench", 1), 1u);
+  EXPECT_EQ(wait_for_publishers("/ftb/left/pose", 0), 0u);
+  EXPECT_EQ(wait_for_publishers("/ftb/right/pose", 0), 0u);
+}
+
 TEST_F(ForceTorqueBroadcasterConfigureTest, CleanupRemovesTheTopics)
 {
   init(kTwoSensors);

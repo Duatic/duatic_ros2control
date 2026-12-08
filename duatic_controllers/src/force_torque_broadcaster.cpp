@@ -24,6 +24,7 @@
 #include <duatic_controllers/force_torque_broadcaster.hpp>
 
 #include <cassert>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -249,22 +250,31 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
   // sensor topics
   const std::string topic_prefix =
       (params_->topic_prefix.empty() ? get_node()->get_name() : params_->topic_prefix) + "/";
+  const bool poses_enabled = (params_->topic_pub_frequency > 0.0);
+  topics_pub_period_ =
+      poses_enabled ? rclcpp::Duration::from_seconds(1.0 / params_->topic_pub_frequency) : rclcpp::Duration(0, 0);
+  if (!poses_enabled) {
+    RCLCPP_INFO(get_node()->get_logger(), "Topic frequency is set to 0.0, not publishing sensor poses");
+  }
   for (std::size_t i = 0; i < sensors_.size(); i++) {
     Sensor& sensor = sensors_[i];
     const std::string& sensor_name = params_->sensor_names[i];
     sensor.wrench_pub = get_node()->create_publisher<WrenchStamped>(
         topic_prefix + sensor_name + "/" + params_->sensor_wrench_suffix, rclcpp::QoS(1).durability_volatile());
     sensor.wrench_pub_realtime = std::make_unique<realtime_tools::RealtimePublisher<WrenchStamped>>(sensor.wrench_pub);
-    sensor.pose_pub = get_node()->create_publisher<PoseStamped>(
-        topic_prefix + sensor_name + "/" + params_->sensor_pose_suffix, rclcpp::QoS(1).durability_volatile());
-    sensor.pose_pub_realtime = std::make_unique<realtime_tools::RealtimePublisher<PoseStamped>>(sensor.pose_pub);
     // set once to avoid string copies at runtime
     sensor.wrench_msg.header.frame_id = reference_frame;
-    sensor.pose_msg.header.frame_id = reference_frame;
+    RCLCPP_INFO(get_node()->get_logger(), "Sensor '%s' at frame '%s', publishing on '%s'", sensor_name.c_str(),
+                robot_model_.frames[sensor.sensor_frame_idx].name.c_str(), sensor.wrench_pub->get_topic_name());
 
-    RCLCPP_INFO(get_node()->get_logger(), "Sensor '%s' at frame '%s', publishing on '%s' and '%s'", sensor_name.c_str(),
-                robot_model_.frames[sensor.sensor_frame_idx].name.c_str(), sensor.wrench_pub->get_topic_name(),
-                sensor.pose_pub->get_topic_name());
+    if (poses_enabled) {
+      sensor.pose_pub = get_node()->create_publisher<PoseStamped>(
+          topic_prefix + sensor_name + "/" + params_->sensor_pose_suffix, rclcpp::QoS(1).durability_volatile());
+      sensor.pose_pub_realtime = std::make_unique<realtime_tools::RealtimePublisher<PoseStamped>>(sensor.pose_pub);
+      sensor.pose_msg.header.frame_id = reference_frame;
+      RCLCPP_INFO(get_node()->get_logger(), "Sensor '%s' publishing its pose on '%s'", sensor_name.c_str(),
+                  sensor.pose_pub->get_topic_name());
+    }
   }
 
   return controller_interface::CallbackReturn::SUCCESS;
@@ -281,6 +291,9 @@ controller_interface::CallbackReturn
 ForceTorqueBroadcaster::on_activate([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
   read_states();
+  // publish the poses on the first update, never if disabled
+  topics_pub_next_time_ =
+      (topics_pub_period_ > rclcpp::Duration(0, 0)) ? get_node()->now() : rclcpp::Time::max(RCL_ROS_TIME);
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
@@ -290,7 +303,14 @@ controller_interface::return_type ForceTorqueBroadcaster::update(const rclcpp::T
   // TODO(pvonwirth): estimate and publish the sensor wrenches
   read_states();
   update_model();
-  publish_poses(time);
+
+  // publish the sensor poses at the requested frequency, but not faster than the update rate
+  assert((time.get_clock_type() == RCL_ROS_TIME) && "time provided by the wrong time source");
+  if (time >= topics_pub_next_time_) {
+    publish_poses(time);
+    topics_pub_next_time_ = std::max(time, topics_pub_next_time_ + topics_pub_period_);
+  }
+
   return controller_interface::return_type::OK;
 }
 

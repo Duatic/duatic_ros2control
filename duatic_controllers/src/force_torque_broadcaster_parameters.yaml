@@ -3,14 +3,20 @@ force_torque_broadcaster:
     type: string
     default_value: ""
     description: "Prefix to all topics. If empty, the controller name is used."
-  sensor_wrench_suffix:
-    type: string
-    default_value: "wrench"
-    description: "Suffix of the topics publishing the sensor wrenches (local, reference-aligned)."
   sensor_pose_suffix:
     type: string
     default_value: "pose"
-    description: "Suffix of the topics publishing the sensor poses in reference frame."
+    description: "Suffix of the topics publishing the sensor poses relative to reference_frame."
+  sensor_wrench_suffix:
+    type: string
+    default_value: "wrench"
+    description: "Suffix of the topics publishing the sensor wrenches acting on the sensor point, in reference_frame axes."
+  topic_pub_frequency:
+    type: double
+    default_value: 100.0
+    description: "Frequency [Hz] of the topic publications."
+    validation:
+      bounds<>: [0.0, 1000.0]
 
   reference_frame:
     type: string

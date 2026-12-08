@@ -137,9 +137,9 @@ private:
 
     rclcpp::Publisher<WrenchStamped>::SharedPtr wrench_pub;
     realtime_tools::RealtimePublisher<WrenchStamped>::UniquePtr wrench_pub_realtime;
-    WrenchStamped wrench_msg;  // expressed in reference_frame, frame_id set in on_configure()
+    WrenchStamped wrench_msg;  // torque about the sensor point, reference_frame axes, frame_id set in on_configure()
 
-    rclcpp::Publisher<PoseStamped>::SharedPtr pose_pub;
+    rclcpp::Publisher<PoseStamped>::SharedPtr pose_pub;  // none if topic_pub_frequency is 0
     realtime_tools::RealtimePublisher<PoseStamped>::UniquePtr pose_pub_realtime;
     PoseStamped pose_msg;  // relative to reference_frame, frame_id set in on_configure()
   };
@@ -150,6 +150,10 @@ private:
   pinocchio::Data robot_data_;
   pinocchio::FrameIndex reference_frame_idx_ = 0;
   pinocchio::JointIndex wrench_root_ = 0;  // deepest joint shared by all sensor chains, or the universe
+
+  // topic publication timing
+  rclcpp::Duration topics_pub_period_{ 0, 0 };  // zero if disabled
+  rclcpp::Time topics_pub_next_time_{ 0, 0, RCL_ROS_TIME };
 
   Eigen::VectorXd q_neutral_;
   Eigen::VectorXd joint_positions_;  // one per joint, in model order
