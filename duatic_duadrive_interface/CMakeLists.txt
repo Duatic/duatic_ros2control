@@ -13,6 +13,7 @@ set(PUBLIC_DEPENDENCY_TARGETS
   duatic_duadrive_sdk::duatic_duadrive_sdk
   duatic_ecat_interface::duatic_ecat_interface
   duatic_message_logger::duatic_message_logger
+  pinocchio::pinocchio
 )
 
 # Package name = target namespace; list exceptions via find_package() separately
@@ -26,6 +27,7 @@ endforeach()
 
 # ---- Targets --------------------------------------------------------------
 add_library(${PROJECT_NAME} SHARED
+  src/dynamic_model/pinocchio_model.cpp
   src/duadrive_interface.cpp
   src/duadrive_interface_base.cpp
   src/duadrive_interface_mock.cpp
@@ -72,6 +74,12 @@ if(BUILD_TESTING)
     test/test_travel_range.cpp
   )
   target_link_libraries(test_travel_range
+    ${PROJECT_NAME}
+  )
+  ament_add_gtest(test_communication_timeout
+    test/test_communication_timeout.cpp
+  )
+  target_link_libraries(test_communication_timeout
     ${PROJECT_NAME}
   )
 endif()

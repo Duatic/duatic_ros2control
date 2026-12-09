@@ -21,6 +21,7 @@
   <depend>duatic_duadrive_sdk</depend>
   <depend>duatic_ecat_interface</depend>
   <depend>duatic_message_logger</depend>
+  <depend>pinocchio</depend>
 
   <export>
     <build_type>ament_cmake</build_type>
