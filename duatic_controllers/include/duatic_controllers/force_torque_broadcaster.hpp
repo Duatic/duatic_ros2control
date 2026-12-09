@@ -29,13 +29,13 @@
 
 #include <controller_interface/controller_interface.hpp>
 #include <duatic_controller_msgs/msg/measured_torques.hpp>
-#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 
 // ROS2
 #include <realtime_tools/realtime_publisher.hpp>
 
-#include <Eigen/SVD>  // NOLINT(build/include_order)
+#include <Eigen/Core>  // NOLINT(build/include_order)
 
 // Pinocchio
 #include <pinocchio/multibody/data.hpp>
@@ -46,30 +46,6 @@
 
 namespace duatic::controllers
 {
-/**
- * @brief Estimates a wrench from external joint torques, allocating memory only on construction.
- */
-class WrenchSolver
-{
-public:
-  using Jacobian = Eigen::Matrix<double, 6, Eigen::Dynamic>;
-  using Wrench = Eigen::Matrix<double, 6, 1>;
-
-  WrenchSolver() = default;
-  /// @brief Preallocates the workspace for a model with nv velocity dimensions.
-  explicit WrenchSolver(Eigen::Index nv);
-
-  /**
-   * @brief Solves J^T * wrench = tau_ext for the wrench, regularised by lambda.
-   * @return False, leaving wrench unchanged, if J or tau_ext holds a non-finite value.
-   */
-  bool solve(const Jacobian& J, const Eigen::VectorXd& tau_ext, double lambda, bool use_svd_solver, Wrench& wrench);
-
-private:
-  Eigen::MatrixXd J_reg_;
-  Eigen::JacobiSVD<Eigen::MatrixXd> svd_;
-};
-
 /**
  * @brief Estimates the wrenches of virtual sensors that react against a common reference frame.
  *
@@ -114,15 +90,12 @@ public:
   /// @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_cleanup
   controller_interface::CallbackReturn on_cleanup(const rclcpp_lifecycle::State& previous_state) override;
 
-  /**
-   * @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_activate
-   * @throws duatic::controllers::exceptions::MissingInterfaceValue if a state interface has no value.
-   */
+  /// @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_activate
   controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State& previous_state) override;
 
 private:
   using MeasuredTorques = duatic_controller_msgs::msg::MeasuredTorques;
-  using PoseStamped = geometry_msgs::msg::PoseStamped;
+  using PointStamped = geometry_msgs::msg::PointStamped;
   using WrenchStamped = geometry_msgs::msg::WrenchStamped;
 
   std::unique_ptr<force_torque_broadcaster::ParamListener> param_listener_;
@@ -139,14 +112,23 @@ private:
 
     const force_torque_broadcaster::Params::Sensors::MapSensorNames& params;  // entry of params_'s sensor map
     pinocchio::FrameIndex sensor_frame_idx = 0;  // added frame at the sensor_position offset of sensor_frame
+    double torque_scaling_length = 1.0;          // [m] current scaling of the torque rows to force units
+    double inverse_angular_norm2 = 1.0;          // 1 / max(revolute chain joints, 1)
 
+    // publishers: none if topic_pub_frequency is 0
     rclcpp::Publisher<WrenchStamped>::SharedPtr wrench_pub;
     realtime_tools::RealtimePublisher<WrenchStamped>::UniquePtr wrench_pub_realtime;
     WrenchStamped wrench_msg;  // applied from outside, torque about the sensor point, reference_frame axes
+    rclcpp::Publisher<PointStamped>::SharedPtr position_pub;
+    realtime_tools::RealtimePublisher<PointStamped>::UniquePtr position_pub_realtime;
+    PointStamped position_msg;  // sensor point in reference_frame
+  };
 
-    rclcpp::Publisher<PoseStamped>::SharedPtr pose_pub;  // none if topic_pub_frequency is 0
-    realtime_tools::RealtimePublisher<PoseStamped>::UniquePtr pose_pub_realtime;
-    PoseStamped pose_msg;  // relative to reference_frame, frame_id set in on_configure()
+  /// @brief Form of the wrench solve, chosen in on_configure().
+  enum class SolveMethod
+  {
+    kLeastSquares,  // 6 * sensors <= active joints
+    kMinimumNorm,   // 6 * sensors > active joints
   };
 
   std::vector<Sensor> sensors_;  // in sensor_names order, set at on_configure
@@ -154,7 +136,9 @@ private:
   pinocchio::Model robot_model_;
   pinocchio::Data robot_data_;
   pinocchio::FrameIndex reference_frame_idx_ = 0;
-  pinocchio::JointIndex wrench_root_ = 0;  // deepest joint shared by all sensor chains, or the universe
+  std::vector<Eigen::Index> active_joints_;  // velocity indices of the joints on any sensor chain, ascending
+  SolveMethod solve_method_ = SolveMethod::kLeastSquares;
+  double min_torque_scaling_length2_ = 0.0;  // [m^2] squared lower level of the torque scaling lengths
 
   rclcpp::Publisher<MeasuredTorques>::SharedPtr external_torques_pub_;  // none if topic_pub_frequency is 0
   realtime_tools::RealtimePublisher<MeasuredTorques>::UniquePtr external_torques_pub_realtime_;
@@ -167,10 +151,22 @@ private:
   Eigen::VectorXd q_;    // measured joint positions
   Eigen::VectorXd tau_;  // measured joint torques, after compensate_dynamics() the torques applied from outside
 
-  /// @brief Registers q_ and tau_ per joint for ros2_control introspection.
+  // wrench estimation workspace, sized in on_configure()
+  pinocchio::Data::Matrix6x reference_jacobian_;  // reference_frame, world axes, set by update_model()
+  pinocchio::Data::Matrix6x sensor_jacobian_;     // one sensor at a time, world axes
+  Eigen::MatrixXd jacobians_;   // relative Jacobians of the active joints, 6 rows per sensor, reference_frame axes
+  Eigen::VectorXd active_tau_;  // tau_ of the active joints
+  Eigen::VectorXd torque_residuals_;  // active joint torques the wrenches do not explain
+  double residual_norm_ = 0.0;        // norm of torque_residuals_, an indication of the estimation quality
+  Eigen::MatrixXd solver_matrix_;     // normal matrix of the smaller dimension, then its LDL^T factors
+  Eigen::VectorXd solver_vector_;     // right-hand side, then solution
+  Eigen::Transpositions<Eigen::Dynamic, Eigen::Dynamic, Eigen::Index> solver_transpositions_;  // LDL^T pivoting
+  Eigen::VectorXd wrenches_;  // per sensor: force, then torque about the sensor point, reference_frame axes
+
+  /// @brief Registers q_ and tau_ per joint and residual_norm_ for ros2_control introspection, if enabled in params_.
   void register_introspection();
 
-  /// @brief Unregisters q_ and tau_ from ros2_control introspection, if enabled in params_.
+  /// @brief Unregisters q_, tau_ and residual_norm_ from ros2_control introspection, if enabled in params_.
   void unregister_introspection();
 
   /**
@@ -179,17 +175,50 @@ private:
    */
   void read_states();
 
-  /// @brief Updates the joint and frame placements of robot_data_ from q_.
+  /// @brief Updates the joint and frame placements, the joint Jacobians and reference_jacobian_ from q_.
   void update_model();
+
+  /**
+   * @brief Computes the unscaled rows of jacobians_ of a sensor, in reference_frame axes.
+   * @param sensor_index Index into sensors_.
+   * @pre update_model() ran for q_.
+   */
+  void compute_relative_jacobian(std::size_t sensor_index);
 
   /// @brief Turns the measured tau_ into the torques applied from outside, gravity at q_ minus measured.
   void compensate_dynamics();
 
   /**
-   * @brief Publishes the sensor frame poses relative to reference_frame.
+   * @brief Assembles the relative Jacobians, torque rows scaled to force units, and the active joint torques.
+   * @pre update_model() and compensate_dynamics() ran for q_.
+   */
+  void assemble_wrench_problem();
+
+  /// @brief Computes torque_residuals_ and residual_norm_ of the still scaled wrenches_.
+  void evaluate_residual();
+
+  /// @brief Scales the torques in wrenches_ back from force units.
+  void unscale_torques();
+
+  /**
+   * @brief Estimates wrenches_ as the least squares fit of the active joint torques.
+   * @pre 6 * sensors <= active joints, and update_model() and compensate_dynamics() ran for q_.
+   * @note Not minimum norm: at singularities, the weakest wrench directions are damped towards zero.
+   */
+  void estimate_wrenches_least_squares();
+
+  /**
+   * @brief Estimates wrenches_ as the minimum norm solution of the active joint torques.
+   * @pre 6 * sensors > active joints, and update_model() and compensate_dynamics() ran for q_.
+   * @note Unobservable wrench directions are zero; weak joint directions are damped.
+   */
+  void estimate_wrenches_minimum_norm();
+
+  /**
+   * @brief Publishes the sensor wrenches_ and the sensor points in reference_frame.
    * @param stamp Header stamp of the published messages.
    */
-  void publish_poses(const rclcpp::Time& stamp);
+  void publish_wrenches(const rclcpp::Time& stamp);
 
   /**
    * @brief Publishes tau_ as the external torques.

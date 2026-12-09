@@ -24,14 +24,16 @@
 #include <duatic_controllers/force_torque_broadcaster.hpp>
 
 #include <cassert>
+#include <cmath>
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
 #include <pinocchio/algorithm/check-data.hpp>
 #include <pinocchio/algorithm/frames.hpp>
-#include <pinocchio/algorithm/kinematics.hpp>
+#include <pinocchio/algorithm/jacobian.hpp>
 #include <pinocchio/algorithm/rnea.hpp>  // pinocchio::computeGeneralizedGravity
 #include <pinocchio/parsers/urdf.hpp>
 #include <duatic_controllers/ros2_control_compat.hpp>
@@ -40,37 +42,64 @@
 
 namespace duatic::controllers
 {
-
-WrenchSolver::WrenchSolver(const Eigen::Index nv)
-  : J_reg_(nv, 6), svd_(nv, 6, Eigen::ComputeThinU | Eigen::ComputeThinV)
+namespace
 {
-}
+// squared lower level of the torque scaling lengths per lambda_regularization;
+// bounds the damping of torque pivots to a relative (1 / 100)^2 for any lambda
+constexpr double kTorquePivotPerLambda = 100.0;
 
-bool WrenchSolver::solve(const Jacobian& J, const Eigen::VectorXd& tau_ext, const double lambda,
-                         const bool use_svd_solver, Wrench& wrench)
+/**
+ * @brief Solves A x = b by LDL^T with diagonal pivoting, raising weak pivots smoothly to at least lambda.
+ * @param A Symmetric matrix, only its lower triangle is read; overwritten by the factors.
+ * @param lambda Minimum pivot, in the units of A.
+ * @param x Right-hand side b on entry, solution on return.
+ * @param transpositions Workspace, the pivoting on return.
+ * @pre A is square, and x and transpositions have its size.
+ */
+void solve_modified_ldlt(Eigen::MatrixXd& A, const double lambda, Eigen::VectorXd& x,
+                         Eigen::Transpositions<Eigen::Dynamic, Eigen::Dynamic, Eigen::Index>& transpositions)
 {
-  // Eigen 3.4 SVD solves read an uninitialised rank on non-finite input and can segfault
-  if (!J.allFinite() || !tau_ext.allFinite()) {
-    return false;
+  const Eigen::Index size = x.size();
+  assert((A.rows() == size) && (A.cols() == size) && "A must be square and match x");
+  assert((transpositions.size() == size) && "transpositions size");
+
+  for (Eigen::Index k = 0; k < size; k++) {
+    const Eigen::Index remaining = size - k - 1;
+
+    // pivot on the largest remaining diagonal, swapping its row and column into k within the lower triangle
+    Eigen::Index pivot = 0;
+    A.diagonal().tail(size - k).maxCoeff(&pivot);
+    pivot += k;
+    transpositions.indices()[k] = pivot;
+    if (pivot != k) {
+      A.row(k).head(k).swap(A.row(pivot).head(k));
+      A.col(k).tail(size - pivot - 1).swap(A.col(pivot).tail(size - pivot - 1));
+      std::swap(A(k, k), A(pivot, pivot));
+      for (Eigen::Index i = k + 1; i < pivot; i++) {
+        std::swap(A(i, k), A(pivot, i));
+      }
+    }
+
+    // d + lambda^2 / (d + lambda) is lambda at d = 0 and fades to d for d >> lambda
+    const double d_raw = std::max(A(k, k), 0.0);
+    const double d = d_raw + lambda * lambda / (d_raw + lambda);
+    A(k, k) = d;
+
+    // Schur complement of the remaining block, then the column of L
+    A.bottomRightCorner(remaining, remaining)
+        .selfadjointView<Eigen::Lower>()
+        .rankUpdate(A.col(k).tail(remaining), -1.0 / d);
+    A.col(k).tail(remaining) /= d;
   }
 
-  // Solve for wrench: F = (J^T)^+ * tau_ext
-  if (use_svd_solver) {
-    J_reg_ = J.transpose();
-    J_reg_.diagonal().array() += lambda;
-    svd_.compute(J_reg_);
-    // Same result as svd_.solve(tau_ext), which allocates a temporary
-    const Eigen::Index rank = svd_.rank();
-    Wrench scaled = Wrench::Zero();
-    scaled.head(rank).noalias() = svd_.matrixU().leftCols(rank).transpose() * tau_ext;
-    scaled.head(rank).array() /= svd_.singularValues().head(rank).array();
-    wrench.noalias() = svd_.matrixV().leftCols(rank) * scaled.head(rank);
-    return true;
-  }
-  const Eigen::Matrix<double, 6, 6> A = J * J.transpose() + lambda * Eigen::Matrix<double, 6, 6>::Identity();
-  wrench = A.ldlt().solve(J * tau_ext);
-  return true;
+  // P A P^T = L D L^T
+  x = transpositions * x;
+  A.triangularView<Eigen::UnitLower>().solveInPlace(x);
+  x.array() /= A.diagonal().array();
+  A.triangularView<Eigen::UnitLower>().transpose().solveInPlace(x);
+  x = transpositions.transpose() * x;
 }
+}  // namespace
 
 ForceTorqueBroadcaster::ForceTorqueBroadcaster()
   : controller_interface::ControllerInterface(), params_(std::make_shared<force_torque_broadcaster::Params>())
@@ -145,6 +174,11 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
       return controller_interface::CallbackReturn::FAILURE;
     }
   }
+  // state_interface_configuration() relies on this
+  assert((robot_model_.names[0] == "universe") && "joint 0 is expected to be Pinocchio's universe joint");
+  // joints get consecutive q/v indices in model order, so the joint with q/v index idx is joint idx + 1
+  assert((robot_model_.nq == robot_model_.nv) && (robot_model_.nv == robot_model_.njoints - 1) &&
+         "all joints are 1-DOF, so nq, nv and njoints-1 must all agree");
 
   const std::string& reference_frame = params_->reference_frame;
   if (!robot_model_.existFrame(reference_frame)) {
@@ -158,15 +192,14 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
   // the reference frame, without their common part towards the root
   std::vector<bool> chain_joints(static_cast<std::size_t>(robot_model_.njoints), false);  // by joint id
   // the joints moving a frame, from its parent joint up to, but excluding, the root
-  const auto ancestor_joints = [this](const std::string& frame) {
+  const auto ancestor_joints = [this](const pinocchio::FrameIndex frame_idx) {
     std::vector<pinocchio::JointIndex> joints;
-    for (pinocchio::JointIndex j = robot_model_.frames[robot_model_.getFrameId(frame)].parentJoint; j != 0;
-         j = robot_model_.parents[j]) {
+    for (pinocchio::JointIndex j = robot_model_.frames[frame_idx].parentJoint; j != 0; j = robot_model_.parents[j]) {
       joints.push_back(j);
     }
     return joints;
   };
-  const std::vector<pinocchio::JointIndex> reference_joints = ancestor_joints(reference_frame);
+  const std::vector<pinocchio::JointIndex> reference_joints = ancestor_joints(reference_frame_idx_);
   sensors_.reserve(params_->sensor_names.size());
   for (const std::string& sensor_name : params_->sensor_names) {
     const auto sensor_params_it = params_->sensors.sensor_names_map.find(sensor_name);
@@ -197,7 +230,7 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
         robot_model_.addFrame(pinocchio::Frame(virtual_frame, parent_frame.parentJoint, parent_frame_idx,
                                                parent_frame.placement * sensor_offset, pinocchio::OP_FRAME));
 
-    std::vector<pinocchio::JointIndex> sensor_chain = ancestor_joints(sensor_frame);
+    std::vector<pinocchio::JointIndex> sensor_chain = ancestor_joints(sensor.sensor_frame_idx);
     std::vector<pinocchio::JointIndex> reference_chain = reference_joints;
     while (!sensor_chain.empty() && !reference_chain.empty() && (sensor_chain.back() == reference_chain.back())) {
       sensor_chain.pop_back();
@@ -211,8 +244,8 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     }
 
     RCLCPP_INFO(get_node()->get_logger(),
-                "Sensor '%s' chain between reference_frame '%s' and sensor_frame '%s':", sensor_name.c_str(),
-                reference_frame.c_str(), sensor_frame.c_str());
+                "Sensor '%s' at frame '%s', chain between reference_frame '%s' and sensor_frame '%s':",
+                sensor_name.c_str(), virtual_frame.c_str(), reference_frame.c_str(), sensor_frame.c_str());
     for (const std::vector<pinocchio::JointIndex>* chain : { &sensor_chain, &reference_chain }) {
       for (const pinocchio::JointIndex j : *chain) {
         chain_joints[j] = true;
@@ -221,38 +254,76 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     }
   }
 
-  // the wrench root is the deepest joint above reference_frame on no chain, or the universe
-  wrench_root_ = 0;
-  for (const pinocchio::JointIndex j : reference_joints) {
-    if (!chain_joints[j]) {
-      wrench_root_ = j;
-      break;
+  // only the joints on a sensor chain take part in the wrench estimation
+  active_joints_.clear();
+  RCLCPP_INFO(get_node()->get_logger(), "Active joints of the wrench estimation:");
+  for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
+    if (chain_joints[j]) {
+      active_joints_.push_back(robot_model_.joints[j].idx_v());
+      RCLCPP_INFO(get_node()->get_logger(), " - %s", robot_model_.names[j].c_str());
     }
   }
-  RCLCPP_INFO(get_node()->get_logger(), "Wrench root: %s", robot_model_.names[wrench_root_].c_str());
 
-  // state_interface_configuration() relies on this
-  assert((robot_model_.names[0] == "universe") && "joint 0 is expected to be Pinocchio's universe joint");
-  // joints get consecutive q/v indices in model order, so the joint with q/v index idx is joint idx + 1
-  assert((robot_model_.nq == robot_model_.nv) && (robot_model_.nv == robot_model_.njoints - 1) &&
-         "all joints are 1-DOF, so nq, nv and njoints-1 must all agree");
+  // solve in the smaller dimension: least squares over the wrenches, or minimum norm over the joints
+  const Eigen::Index wrench_size = 6 * static_cast<Eigen::Index>(sensors_.size());
+  const Eigen::Index joint_size = static_cast<Eigen::Index>(active_joints_.size());
+  solve_method_ = (wrench_size <= joint_size) ? SolveMethod::kLeastSquares : SolveMethod::kMinimumNorm;
+  RCLCPP_INFO(get_node()->get_logger(), "Wrench solver: %s for %zu wrench components and %zu active joints",
+              (solve_method_ == SolveMethod::kLeastSquares) ? "least squares" : "minimum norm", 6 * sensors_.size(),
+              active_joints_.size());
 
+  // the model is complete: preallocate everything the update uses
   robot_data_ = pinocchio::Data(robot_model_);
   if (!robot_model_.check(robot_data_)) {
     RCLCPP_ERROR(get_node()->get_logger(), "Pinocchio data check failed, 'robot_data_' is not consistent with "
                                            "'robot_model_'");
     return controller_interface::CallbackReturn::ERROR;
   }
-  q_ = Eigen::VectorXd::Zero(robot_model_.nq);
+  q_ = pinocchio::neutral(robot_model_);
   tau_ = Eigen::VectorXd::Zero(robot_model_.nv);
+  reference_jacobian_ = pinocchio::Data::Matrix6x::Zero(6, robot_model_.nv);
+  sensor_jacobian_ = pinocchio::Data::Matrix6x::Zero(6, robot_model_.nv);
+  jacobians_ = Eigen::MatrixXd::Zero(wrench_size, joint_size);
+  active_tau_ = Eigen::VectorXd::Zero(joint_size);
+  torque_residuals_ = Eigen::VectorXd::Zero(joint_size);
+  const Eigen::Index solver_size = std::min(wrench_size, joint_size);
+  solver_matrix_ = Eigen::MatrixXd::Zero(solver_size, solver_size);
+  solver_vector_ = Eigen::VectorXd::Zero(solver_size);
+  solver_transpositions_.resize(solver_size);
+  wrenches_ = Eigen::VectorXd::Zero(wrench_size);
+  residual_norm_ = 0.0;
+  min_torque_scaling_length2_ = kTorquePivotPerLambda * params_->lambda_regularization;
 
-  // sensor topics
-  const std::string topic_prefix =
-      (params_->topic_prefix.empty() ? get_node()->get_name() : params_->topic_prefix) + "/";
-  const bool topics_enabled = (params_->topic_pub_frequency > 0.0);
-  topics_pub_period_ =
-      topics_enabled ? rclcpp::Duration::from_seconds(1.0 / params_->topic_pub_frequency) : rclcpp::Duration(0, 0);
-  if (topics_enabled) {
+  // the angular norm counts the revolute chain joints, so it is the same in every configuration, e.g. the neutral q_
+  update_model();
+  for (std::size_t i = 0; i < sensors_.size(); i++) {
+    compute_relative_jacobian(i);
+    const double angular_norm2 = jacobians_.middleRows<3>(6 * static_cast<Eigen::Index>(i) + 3).squaredNorm();
+    sensors_[i].inverse_angular_norm2 = 1.0 / std::max(angular_norm2, 1.0);
+  }
+
+  // topics, all or none
+  if (params_->topic_pub_frequency > 0.0) {
+    topics_pub_period_ = rclcpp::Duration::from_seconds(1.0 / params_->topic_pub_frequency);
+    const std::string topic_prefix =
+        (params_->topic_prefix.empty() ? get_node()->get_name() : params_->topic_prefix) + "/";
+    for (std::size_t i = 0; i < sensors_.size(); i++) {
+      Sensor& sensor = sensors_[i];
+      const std::string topic_sensor_prefix = topic_prefix + params_->sensor_names[i] + "/";
+      sensor.wrench_pub = get_node()->create_publisher<WrenchStamped>(
+          topic_sensor_prefix + params_->sensor_wrench_suffix, rclcpp::QoS(1).durability_volatile());
+      sensor.wrench_pub_realtime =
+          std::make_unique<realtime_tools::RealtimePublisher<WrenchStamped>>(sensor.wrench_pub);
+      sensor.position_pub = get_node()->create_publisher<PointStamped>(
+          topic_sensor_prefix + params_->sensor_position_suffix, rclcpp::QoS(1).durability_volatile());
+      sensor.position_pub_realtime =
+          std::make_unique<realtime_tools::RealtimePublisher<PointStamped>>(sensor.position_pub);
+      // set once to avoid string copies at runtime
+      sensor.wrench_msg.header.frame_id = reference_frame;
+      sensor.position_msg.header.frame_id = reference_frame;
+      RCLCPP_INFO(get_node()->get_logger(), "Sensor '%s' publishing on '%s' and '%s'", params_->sensor_names[i].c_str(),
+                  sensor.wrench_pub->get_topic_name(), sensor.position_pub->get_topic_name());
+    }
     external_torques_pub_ = get_node()->create_publisher<MeasuredTorques>(
         topic_prefix + params_->external_torques_suffix, rclcpp::QoS(1).durability_volatile());
     external_torques_pub_realtime_ =
@@ -263,31 +334,11 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     RCLCPP_INFO(get_node()->get_logger(), "Publishing external torques on '%s'",
                 external_torques_pub_->get_topic_name());
   } else {
-    RCLCPP_INFO(get_node()->get_logger(), "Topic frequency is set to 0.0, not publishing sensor poses and external "
-                                          "torques");
-  }
-  for (std::size_t i = 0; i < sensors_.size(); i++) {
-    Sensor& sensor = sensors_[i];
-    const std::string& sensor_name = params_->sensor_names[i];
-    sensor.wrench_pub = get_node()->create_publisher<WrenchStamped>(
-        topic_prefix + sensor_name + "/" + params_->sensor_wrench_suffix, rclcpp::QoS(1).durability_volatile());
-    sensor.wrench_pub_realtime = std::make_unique<realtime_tools::RealtimePublisher<WrenchStamped>>(sensor.wrench_pub);
-    // set once to avoid string copies at runtime
-    sensor.wrench_msg.header.frame_id = reference_frame;
-    RCLCPP_INFO(get_node()->get_logger(), "Sensor '%s' at frame '%s', publishing on '%s'", sensor_name.c_str(),
-                robot_model_.frames[sensor.sensor_frame_idx].name.c_str(), sensor.wrench_pub->get_topic_name());
-
-    if (topics_enabled) {
-      sensor.pose_pub = get_node()->create_publisher<PoseStamped>(
-          topic_prefix + sensor_name + "/" + params_->sensor_pose_suffix, rclcpp::QoS(1).durability_volatile());
-      sensor.pose_pub_realtime = std::make_unique<realtime_tools::RealtimePublisher<PoseStamped>>(sensor.pose_pub);
-      sensor.pose_msg.header.frame_id = reference_frame;
-      RCLCPP_INFO(get_node()->get_logger(), "Sensor '%s' publishing its pose on '%s'", sensor_name.c_str(),
-                  sensor.pose_pub->get_topic_name());
-    }
+    topics_pub_period_ = rclcpp::Duration(0, 0);
+    RCLCPP_INFO(get_node()->get_logger(), "Topic frequency is 0, publishing no topics");
   }
 
-  // if enabled: registered introspection last, as q_ and tau_ must not be resized afterwards
+  // if enabled: registered introspection last, as the registered variables must not be resized afterwards
   register_introspection();
 
   return controller_interface::CallbackReturn::SUCCESS;
@@ -315,15 +366,22 @@ ForceTorqueBroadcaster::on_activate([[maybe_unused]] const rclcpp_lifecycle::Sta
 controller_interface::return_type ForceTorqueBroadcaster::update(const rclcpp::Time& time,
                                                                  [[maybe_unused]] const rclcpp::Duration& period)
 {
-  // TODO(pvonwirth): estimate and publish the sensor wrenches
   read_states();
   update_model();
   compensate_dynamics();
+  switch (solve_method_) {
+    case SolveMethod::kLeastSquares:
+      estimate_wrenches_least_squares();
+      break;
+    case SolveMethod::kMinimumNorm:
+      estimate_wrenches_minimum_norm();
+      break;
+  }
 
   // publish the topics at the requested frequency, but not faster than the update rate
   assert((time.get_clock_type() == RCL_ROS_TIME) && "time provided by the wrong time source");
   if (time >= topics_pub_next_time_) {
-    publish_poses(time);
+    publish_wrenches(time);
     publish_external_torques(time);
     topics_pub_next_time_ = std::max(time, topics_pub_next_time_ + topics_pub_period_);
   }
@@ -336,12 +394,14 @@ void ForceTorqueBroadcaster::register_introspection()
   if (!params_->enable_introspection) {
     return;
   }
-  RCLCPP_INFO(get_node()->get_logger(), "Configuring ROS2control Introspection for joint positions and torques.");
+  RCLCPP_INFO(get_node()->get_logger(), "Configuring ROS2control Introspection for joint positions, torques and the "
+                                        "wrench residual.");
   for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
     const Eigen::Index idx = static_cast<Eigen::Index>(j) - 1;
     REGISTER_ROS2_CONTROL_INTROSPECTION("q_" + robot_model_.names[j], &q_[idx]);
     REGISTER_ROS2_CONTROL_INTROSPECTION("tau_" + robot_model_.names[j], &tau_[idx]);
   }
+  REGISTER_ROS2_CONTROL_INTROSPECTION("wrench_residual_norm", &residual_norm_);
 }
 
 void ForceTorqueBroadcaster::unregister_introspection()
@@ -356,6 +416,7 @@ void ForceTorqueBroadcaster::unregister_introspection()
     UNREGISTER_ROS2_CONTROL_INTROSPECTION("q_" + robot_model_.names[j]);
     UNREGISTER_ROS2_CONTROL_INTROSPECTION("tau_" + robot_model_.names[j]);
   }
+  UNREGISTER_ROS2_CONTROL_INTROSPECTION("wrench_residual_norm");
 }
 
 void ForceTorqueBroadcaster::read_states()
@@ -375,32 +436,122 @@ void ForceTorqueBroadcaster::read_states()
 
 void ForceTorqueBroadcaster::update_model()
 {
-  pinocchio::forwardKinematics(robot_model_, robot_data_, q_);
+  pinocchio::computeJointJacobians(robot_model_, robot_data_, q_);  // includes the forward kinematics
   pinocchio::updateFramePlacements(robot_model_, robot_data_);
+  // pinocchio writes only the columns of the supporting joints, the others stay zero from on_configure()
+  pinocchio::getFrameJacobian(robot_model_, robot_data_, reference_frame_idx_, pinocchio::LOCAL_WORLD_ALIGNED,
+                              reference_jacobian_);
 }
 
 void ForceTorqueBroadcaster::compensate_dynamics()
 {
   // sign flip from the measured actuator torques to the torques applied from outside
+  // TODO(pvonwirth) compensate Coriolis (rnea with zero acceleration), then inertia with a measured acceleration
   tau_ = pinocchio::computeGeneralizedGravity(robot_model_, robot_data_, q_) - tau_;
 }
 
-void ForceTorqueBroadcaster::publish_poses(const rclcpp::Time& stamp)
+void ForceTorqueBroadcaster::compute_relative_jacobian(const std::size_t sensor_index)
 {
   const pinocchio::SE3& reference_pose = robot_data_.oMf[reference_frame_idx_];
-  for (Sensor& sensor : sensors_) {
-    const pinocchio::SE3 pose = reference_pose.actInv(robot_data_.oMf[sensor.sensor_frame_idx]);
-    const Eigen::Quaterniond orientation(pose.rotation());
-    geometry_msgs::msg::Pose& msg_pose = sensor.pose_msg.pose;
-    msg_pose.position.x = pose.translation().x();
-    msg_pose.position.y = pose.translation().y();
-    msg_pose.position.z = pose.translation().z();
-    msg_pose.orientation.x = orientation.x();
-    msg_pose.orientation.y = orientation.y();
-    msg_pose.orientation.z = orientation.z();
-    msg_pose.orientation.w = orientation.w();
-    sensor.pose_msg.header.stamp = stamp;
-    duatic::controllers::compat::publish_rt(sensor.pose_pub_realtime, sensor.pose_msg);
+  const pinocchio::FrameIndex sensor_frame_idx = sensors_[sensor_index].sensor_frame_idx;
+  sensor_jacobian_.setZero();  // pinocchio writes only the columns of the supporting joints
+  pinocchio::getFrameJacobian(robot_model_, robot_data_, sensor_frame_idx, pinocchio::LOCAL_WORLD_ALIGNED,
+                              sensor_jacobian_);
+  const Eigen::Vector3d r = robot_data_.oMf[sensor_frame_idx].translation() - reference_pose.translation();
+
+  // active joint columns minus the reference_frame motion at the sensor point, v + omega x r, in reference_frame axes
+  const Eigen::Index row = 6 * static_cast<Eigen::Index>(sensor_index);
+  for (std::size_t c = 0; c < active_joints_.size(); c++) {
+    const Eigen::Index col = static_cast<Eigen::Index>(c);
+    const Eigen::Index v = active_joints_[c];
+    const Eigen::Vector3d linear = sensor_jacobian_.col(v).head<3>() - reference_jacobian_.col(v).head<3>() +
+                                   r.cross(reference_jacobian_.col(v).tail<3>());
+    const Eigen::Vector3d angular = sensor_jacobian_.col(v).tail<3>() - reference_jacobian_.col(v).tail<3>();
+    jacobians_.block<3, 1>(row, col).noalias() = reference_pose.rotation().transpose() * linear;
+    jacobians_.block<3, 1>(row + 3, col).noalias() = reference_pose.rotation().transpose() * angular;
+  }
+}
+
+void ForceTorqueBroadcaster::assemble_wrench_problem()
+{
+  for (std::size_t i = 0; i < sensors_.size(); i++) {
+    Sensor& sensor = sensors_[i];
+    compute_relative_jacobian(i);
+
+    // torque rows scaled to force units by the RMS lever arm, levelled off at sqrt(min_torque_scaling_length2_)
+    const Eigen::Index row = 6 * static_cast<Eigen::Index>(i);
+    const double linear_norm2 = jacobians_.middleRows<3>(row).squaredNorm();
+    sensor.torque_scaling_length = std::sqrt(linear_norm2 * sensor.inverse_angular_norm2 + min_torque_scaling_length2_);
+    jacobians_.middleRows<3>(row + 3) *= sensor.torque_scaling_length;
+  }
+
+  for (std::size_t c = 0; c < active_joints_.size(); c++) {
+    active_tau_[static_cast<Eigen::Index>(c)] = tau_[active_joints_[c]];
+  }
+}
+
+void ForceTorqueBroadcaster::estimate_wrenches_least_squares()
+{
+  assemble_wrench_problem();
+  // J J^T w = J tau
+  solver_matrix_.triangularView<Eigen::Lower>().setZero();
+  solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_);
+  solver_vector_.noalias() = jacobians_ * active_tau_;
+  solve_modified_ldlt(solver_matrix_, params_->lambda_regularization, solver_vector_, solver_transpositions_);
+  wrenches_ = solver_vector_;
+  evaluate_residual();
+  unscale_torques();
+}
+
+void ForceTorqueBroadcaster::estimate_wrenches_minimum_norm()
+{
+  assemble_wrench_problem();
+  // J^T J v = tau, then w = J v lies in the range of J and has no unobservable component
+  solver_matrix_.triangularView<Eigen::Lower>().setZero();
+  solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_.transpose());
+  solver_vector_ = active_tau_;
+  solve_modified_ldlt(solver_matrix_, params_->lambda_regularization, solver_vector_, solver_transpositions_);
+  wrenches_.noalias() = jacobians_ * solver_vector_;
+  evaluate_residual();
+  unscale_torques();
+}
+
+void ForceTorqueBroadcaster::evaluate_residual()
+{
+  torque_residuals_.noalias() = jacobians_.transpose() * wrenches_;
+  torque_residuals_ -= active_tau_;
+  residual_norm_ = torque_residuals_.norm();
+}
+
+void ForceTorqueBroadcaster::unscale_torques()
+{
+  for (std::size_t i = 0; i < sensors_.size(); i++) {
+    wrenches_.segment<3>(6 * static_cast<Eigen::Index>(i) + 3) *= sensors_[i].torque_scaling_length;
+  }
+}
+
+void ForceTorqueBroadcaster::publish_wrenches(const rclcpp::Time& stamp)
+{
+  const pinocchio::SE3& reference_pose = robot_data_.oMf[reference_frame_idx_];
+  for (std::size_t i = 0; i < sensors_.size(); i++) {
+    const Eigen::Index row = 6 * static_cast<Eigen::Index>(i);
+    Sensor& sensor = sensors_[i];
+    geometry_msgs::msg::Wrench& msg_wrench = sensor.wrench_msg.wrench;
+    msg_wrench.force.x = wrenches_[row];
+    msg_wrench.force.y = wrenches_[row + 1];
+    msg_wrench.force.z = wrenches_[row + 2];
+    msg_wrench.torque.x = wrenches_[row + 3];
+    msg_wrench.torque.y = wrenches_[row + 4];
+    msg_wrench.torque.z = wrenches_[row + 5];
+    sensor.wrench_msg.header.stamp = stamp;
+    duatic::controllers::compat::publish_rt(sensor.wrench_pub_realtime, sensor.wrench_msg);
+
+    const Eigen::Vector3d position = reference_pose.actInv(robot_data_.oMf[sensor.sensor_frame_idx].translation());
+    sensor.position_msg.point.x = position.x();
+    sensor.position_msg.point.y = position.y();
+    sensor.position_msg.point.z = position.z();
+    sensor.position_msg.header.stamp = stamp;
+    duatic::controllers::compat::publish_rt(sensor.position_pub_realtime, sensor.position_msg);
   }
 }
 

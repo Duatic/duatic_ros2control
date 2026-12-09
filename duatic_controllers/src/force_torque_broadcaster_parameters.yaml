@@ -3,10 +3,10 @@ force_torque_broadcaster:
     type: string
     default_value: ""
     description: "Prefix to all topics. If empty, the controller name is used."
-  sensor_pose_suffix:
+  sensor_position_suffix:
     type: string
-    default_value: "pose"
-    description: "Suffix of the topics publishing the sensor poses relative to reference_frame."
+    default_value: "position"
+    description: "Suffix of the topics publishing the sensor points in reference_frame."
   sensor_wrench_suffix:
     type: string
     default_value: "wrench"
@@ -18,7 +18,7 @@ force_torque_broadcaster:
   topic_pub_frequency:
     type: double
     default_value: 100.0
-    description: "Frequency [Hz] of the topic publications."
+    description: "Frequency [Hz] of the topic publications, 0 creates no topics."
     validation:
       bounds<>: [0.0, 1000.0]
 
@@ -50,17 +50,14 @@ force_torque_broadcaster:
         validation:
           fixed_size<>: [3]
 
-  enable_introspection:
-    type: bool
-    default_value: true
-    description: "If true, enables ros2control introspection of the joint positions and external torques."
-
-  # old params
   lambda_regularization:
     type: double
     default_value: 0.0001
-    description: "Regularization parameter for solving for the wrench"
-  use_svd_solver:
+    description: "Minimum pivot [m^2] of the wrench solve, to which weak pivots are raised smoothly."
+    validation:
+      gt<>: [0.0]
+
+  enable_introspection:
     type: bool
     default_value: false
-    description: "Use the SVD solver strategy for the wrench instead of the DLS approach"
+    description: "If true, enables ros2control introspection of the joint positions, external torques and wrench residual."

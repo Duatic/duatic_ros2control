@@ -2,6 +2,10 @@
 Changelog for package duatic_controllers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+* feat!: rework the force torque broadcaster into any number of virtual force/torque sensors against a reference frame
+
 1.0.0 (2026-11-06)
 ------------------
 * feat!: remove the safety scaling controller, which never worked reliably (#39)

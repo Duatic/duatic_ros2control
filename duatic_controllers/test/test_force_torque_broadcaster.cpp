@@ -1,102 +1,567 @@
 /*
  * Copyright 2026 Duatic AG
+ *
+ * Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+ * following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+ * disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+ * following disclaimer in the documentation and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote
+ * products derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+ * INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include <gtest/gtest.h>
 
-#include <atomic>
-#include <cstddef>
-#include <limits>
+#include <chrono>
+#include <map>
+#include <memory>
+#include <numbers>  // NOLINT(build/include_order)
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <Eigen/Core>  // NOLINT(build/include_order)
+#include <duatic_controller_msgs/msg/measured_torques.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
+#include <geometry_msgs/msg/wrench_stamped.hpp>
+#include <hardware_interface/handle.hpp>
+#include <hardware_interface/loaned_state_interface.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
+#include <rclcpp/rclcpp.hpp>
 
 #include <duatic_controllers/force_torque_broadcaster.hpp>
 
-using duatic::controllers::WrenchSolver;
-
 namespace
 {
-std::atomic<bool> g_count_mallocs{ false };
-std::atomic<int> g_malloc_count{ 0 };
+constexpr char kControllerName[] = "ftb";
+constexpr char kWrenchType[] = "geometry_msgs/msg/WrenchStamped";
+constexpr char kPointType[] = "geometry_msgs/msg/PointStamped";
+constexpr char kTorquesType[] = "duatic_controller_msgs/msg/MeasuredTorques";
+
+// A torso carrying two single joint arms
+constexpr char kUrdf[] = R"(<?xml version="1.0"?>
+<robot name="two_arms">
+  <link name="base_link"/>
+  <link name="torso">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
+  </link>
+  <link name="left_flange">
+    <inertial><mass value="1.0"/><origin xyz="0 0 0.1"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
+  </link>
+  <link name="right_flange">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
+  </link>
+  <joint name="torso_joint" type="revolute">
+    <parent link="base_link"/><child link="torso"/><axis xyz="0 0 1"/>
+    <limit lower="-3" upper="3" effort="100" velocity="10"/>
+  </joint>
+  <joint name="left_joint" type="revolute">
+    <parent link="torso"/><child link="left_flange"/><origin xyz="0 0.2 0"/><axis xyz="0 1 0"/>
+    <limit lower="-3" upper="3" effort="100" velocity="10"/>
+  </joint>
+  <joint name="right_joint" type="revolute">
+    <parent link="torso"/><child link="right_flange"/><origin xyz="0 -0.2 0"/><axis xyz="0 1 0"/>
+    <limit lower="-3" upper="3" effort="100" velocity="10"/>
+  </joint>
+</robot>
+)";
+
+// Prismatic x, y, z and revolute x, y, z joints, all at the origin of the massless tool
+constexpr char kSixJointUrdf[] = R"(<?xml version="1.0"?>
+<robot name="six_joints">
+  <link name="base_link"/><link name="l1"/><link name="l2"/><link name="l3"/><link name="l4"/><link name="l5"/>
+  <link name="tool"/>
+  <joint name="px" type="prismatic"><parent link="base_link"/><child link="l1"/><axis xyz="1 0 0"/>
+    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
+  <joint name="py" type="prismatic"><parent link="l1"/><child link="l2"/><axis xyz="0 1 0"/>
+    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
+  <joint name="pz" type="prismatic"><parent link="l2"/><child link="l3"/><axis xyz="0 0 1"/>
+    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
+  <joint name="rx" type="revolute"><parent link="l3"/><child link="l4"/><axis xyz="1 0 0"/>
+    <limit lower="-3" upper="3" effort="100" velocity="1"/></joint>
+  <joint name="ry" type="revolute"><parent link="l4"/><child link="l5"/><axis xyz="0 1 0"/>
+    <limit lower="-3" upper="3" effort="100" velocity="1"/></joint>
+  <joint name="rz" type="revolute"><parent link="l5"/><child link="tool"/><axis xyz="0 0 1"/>
+    <limit lower="-3" upper="3" effort="100" velocity="1"/></joint>
+</robot>
+)";
+
+const std::vector<rclcpp::Parameter> kTwoSensors = {
+  { "sensor_names", std::vector<std::string>{ "left", "right" } },
+  { "sensors.left.sensor_frame", "left_flange" },
+  { "sensors.right.sensor_frame", "right_flange" },
+};
 }  // namespace
 
-// Interposes malloc for the whole test binary, including the controller library, to count heap allocations
-extern "C" void* __libc_malloc(std::size_t size);
-extern "C" void* malloc(std::size_t size)
-{
-  if (g_count_mallocs) {
-    ++g_malloc_count;
-  }
-  return __libc_malloc(size);
-}
-
-namespace
-{
-constexpr Eigen::Index kNv = 9;
-constexpr double kLambda = 1e-6;
-const WrenchSolver::Wrench kWrench = (WrenchSolver::Wrench() << 1.0, -2.0, 3.0, 0.1, -0.2, 0.3).finished();
-
-// The first 6 joint columns form an invertible Jacobian, the rest are unsupported and zero
-WrenchSolver::Jacobian make_jacobian()
-{
-  WrenchSolver::Jacobian J = WrenchSolver::Jacobian::Zero(6, kNv);
-  J.leftCols<6>() = Eigen::Matrix<double, 6, 6>::Identity() + 0.1 * Eigen::Matrix<double, 6, 6>::Ones();
-  return J;
-}
-}  // namespace
-
-class WrenchSolverTest : public testing::TestWithParam<bool>
+class ForceTorqueBroadcasterConfigureTest : public testing::Test
 {
 protected:
-  WrenchSolver solver_{ kNv };
-  WrenchSolver::Wrench wrench_ = WrenchSolver::Wrench::Zero();
+  /// @brief Starts the ROS context shared by the tests of this suite.
+  static void SetUpTestSuite()
+  {
+    rclcpp::init(0, nullptr);
+  }
+
+  /// @brief Stops the ROS context shared by the tests of this suite.
+  static void TearDownTestSuite()
+  {
+    rclcpp::shutdown();
+  }
+
+  /**
+   * @brief Initializes the broadcaster with the given parameters.
+   * @param parameters Node parameter overrides applied at init.
+   * @param urdf Robot description.
+   */
+  void init(const std::vector<rclcpp::Parameter>& parameters, const std::string& urdf = kUrdf)
+  {
+    controller_interface::ControllerInterfaceParams params;
+    params.controller_name = kControllerName;
+    params.robot_description = urdf;
+    params.update_rate = 100;
+    params.controller_manager_update_rate = 100;
+    params.node_options = controller_.define_custom_node_options().parameter_overrides(parameters);
+    ASSERT_EQ(controller_.init(params), controller_interface::return_type::OK);
+  }
+
+  /**
+   * @brief Waits until a topic has the expected number of publishers.
+   * @return The last observed number of publishers.
+   */
+  std::size_t wait_for_publishers(const std::string& topic, const std::size_t expected)
+  {
+    std::size_t count = controller_.get_node()->count_publishers(topic);
+    for (int i = 0; (i < 100) && (count != expected); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      count = controller_.get_node()->count_publishers(topic);
+    }
+    return count;
+  }
+
+  /// @brief Returns the types of a topic as seen in the ROS graph.
+  std::vector<std::string> topic_types(const std::string& topic)
+  {
+    const std::map<std::string, std::vector<std::string>> topics = controller_.get_node()->get_topic_names_and_types();
+    const auto it = topics.find(topic);
+    return (it == topics.end()) ? std::vector<std::string>{} : it->second;
+  }
+
+  duatic::controllers::ForceTorqueBroadcaster controller_;
 };
 
-TEST_P(WrenchSolverTest, RecoversWrenchFromJointTorques)
+TEST_F(ForceTorqueBroadcasterConfigureTest, PublishesSensorAndExternalTorqueTopicsUnderTheControllerName)
 {
-  const auto J = make_jacobian();
-  const Eigen::VectorXd tau_ext = J.transpose() * kWrench;
+  init(kTwoSensors);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 
-  ASSERT_TRUE(solver_.solve(J, tau_ext, kLambda, GetParam(), wrench_));
-  EXPECT_TRUE(wrench_.isApprox(kWrench, 1e-4));
+  for (const std::string topic : { "/ftb/left/wrench", "/ftb/right/wrench" }) {
+    EXPECT_EQ(wait_for_publishers(topic, 1), 1u) << topic;
+    EXPECT_EQ(topic_types(topic), std::vector<std::string>{ kWrenchType }) << topic;
+  }
+  for (const std::string topic : { "/ftb/left/position", "/ftb/right/position" }) {
+    EXPECT_EQ(wait_for_publishers(topic, 1), 1u) << topic;
+    EXPECT_EQ(topic_types(topic), std::vector<std::string>{ kPointType }) << topic;
+  }
+  EXPECT_EQ(wait_for_publishers("/ftb/external_torques", 1), 1u);
+  EXPECT_EQ(topic_types("/ftb/external_torques"), std::vector<std::string>{ kTorquesType });
 }
 
-TEST_P(WrenchSolverTest, RejectsNonFiniteJacobian)
+TEST_F(ForceTorqueBroadcasterConfigureTest, UsesTopicPrefixAndSuffix)
 {
-  auto J = make_jacobian();
-  const Eigen::VectorXd tau_ext = J.transpose() * kWrench;
-  J.col(8).setConstant(std::numeric_limits<double>::quiet_NaN());
+  std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+  parameters.emplace_back("topic_prefix", "virtual");
+  parameters.emplace_back("sensor_wrench_suffix", "force");
+  parameters.emplace_back("sensor_position_suffix", "point");
+  parameters.emplace_back("external_torques_suffix", "torques");
+  init(parameters);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 
-  EXPECT_FALSE(solver_.solve(J, tau_ext, kLambda, GetParam(), wrench_));
+  for (const std::string topic : { "/virtual/left/force", "/virtual/right/force", "/virtual/left/point",
+                                   "/virtual/right/point", "/virtual/torques" }) {
+    EXPECT_EQ(wait_for_publishers(topic, 1), 1u) << topic;
+  }
+  EXPECT_EQ(wait_for_publishers("/ftb/left/wrench", 0), 0u);
+  EXPECT_EQ(wait_for_publishers("/ftb/left/position", 0), 0u);
+  EXPECT_EQ(wait_for_publishers("/ftb/external_torques", 0), 0u);
 }
 
-TEST_P(WrenchSolverTest, RejectsNonFiniteTorques)
+TEST_F(ForceTorqueBroadcasterConfigureTest, ZeroTopicFrequencyCreatesNoTopics)
 {
-  const auto J = make_jacobian();
-  Eigen::VectorXd tau_ext = J.transpose() * kWrench;
-  tau_ext(2) = std::numeric_limits<double>::infinity();
+  std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+  parameters.emplace_back("topic_pub_frequency", 0.0);
+  init(parameters);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 
-  EXPECT_FALSE(solver_.solve(J, tau_ext, kLambda, GetParam(), wrench_));
+  for (const std::string topic : { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position",
+                                   "/ftb/external_torques" }) {
+    EXPECT_EQ(wait_for_publishers(topic, 0), 0u) << topic;
+  }
 }
 
-TEST_P(WrenchSolverTest, DoesNotAllocateWhenSolving)
+TEST_F(ForceTorqueBroadcasterConfigureTest, CleanupRemovesTheTopics)
 {
-  const auto J = make_jacobian();
-  const Eigen::VectorXd tau_ext = J.transpose() * kWrench;
+  init(kTwoSensors);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(wait_for_publishers("/ftb/left/wrench", 1), 1u);
 
-  // Checks that the counter sees allocations made from inside the controller library
-  g_malloc_count = 0;
-  g_count_mallocs = true;
-  const WrenchSolver probe{ kNv };
-  g_count_mallocs = false;
-  ASSERT_GT(g_malloc_count, 0);
-
-  g_malloc_count = 0;
-  g_count_mallocs = true;
-  const bool solved = solver_.solve(J, tau_ext, kLambda, GetParam(), wrench_);
-  g_count_mallocs = false;
-
-  ASSERT_TRUE(solved);
-  EXPECT_EQ(g_malloc_count, 0);
+  ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  for (const std::string topic :
+       { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position" }) {
+    EXPECT_EQ(wait_for_publishers(topic, 0), 0u) << topic;
+  }
 }
 
-INSTANTIATE_TEST_SUITE_P(Solvers, WrenchSolverTest, testing::Values(true, false),
-                         [](const testing::TestParamInfo<bool>& info) { return info.param ? "Svd" : "Dls"; });
+TEST_F(ForceTorqueBroadcasterConfigureTest, ReconfigureKeepsOnePublisherPerTopic)
+{
+  init(kTwoSensors);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  for (const std::string topic :
+       { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position" }) {
+    EXPECT_EQ(wait_for_publishers(topic, 1), 1u) << topic;
+  }
+}
+
+TEST_F(ForceTorqueBroadcasterConfigureTest, FailedConfigureCreatesNoTopics)
+{
+  init({
+      { "sensor_names", std::vector<std::string>{ "left", "right" } },
+      { "sensors.left.sensor_frame", "left_flange" },
+      { "sensors.right.sensor_frame", "unknown_frame" },
+  });
+  EXPECT_NE(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  for (const std::string topic :
+       { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position" }) {
+    EXPECT_EQ(wait_for_publishers(topic, 0), 0u) << topic;
+  }
+}
+
+namespace
+{
+/// @brief Returns the parameters of a reference frame and sensors named after their frames.
+std::vector<rclcpp::Parameter> sensor_parameters(const std::string& reference_frame,
+                                                 const std::vector<std::string>& sensor_frames)
+{
+  std::vector<rclcpp::Parameter> parameters = {
+    { "reference_frame", reference_frame },
+    { "sensor_names", sensor_frames },
+  };
+  for (const std::string& frame : sensor_frames) {
+    parameters.emplace_back("sensors." + frame + ".sensor_frame", frame);
+  }
+  return parameters;
+}
+}  // namespace
+
+TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsAndEffortsOfAllModelJoints)
+{
+  init(sensor_parameters("torso", { "left_flange" }));
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  const controller_interface::InterfaceConfiguration config = controller_.state_interface_configuration();
+  EXPECT_EQ(config.type, controller_interface::interface_configuration_type::INDIVIDUAL);
+  EXPECT_EQ(config.names,
+            (std::vector<std::string>{ "torso_joint/position", "left_joint/position", "right_joint/position",
+                                       "torso_joint/effort", "left_joint/effort", "right_joint/effort" }));
+}
+
+TEST_F(ForceTorqueBroadcasterConfigureTest, FailsWithoutJointBetweenReferenceAndSensor)
+{
+  init(sensor_parameters("left_flange", { "left_flange" }));
+  EXPECT_NE(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+}
+
+class ForceTorqueBroadcasterPublishTest : public ForceTorqueBroadcasterConfigureTest
+{
+protected:
+  /// @brief Returns the loaned interfaces before the storage backing them goes away.
+  void TearDown() override
+  {
+    controller_.release_interfaces();
+  }
+
+  /**
+   * @brief Initializes, configures and activates the broadcaster with all joint states at zero.
+   * @param parameters Node parameter overrides applied at init.
+   * @param urdf Robot description.
+   */
+  void activate(const std::vector<rclcpp::Parameter>& parameters, const std::string& urdf = kUrdf)
+  {
+    init(parameters, urdf);
+    configure_and_activate();
+  }
+
+  /// @brief Configures and activates the initialized broadcaster with all joint states at zero.
+  void configure_and_activate()
+  {
+    ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    std::vector<hardware_interface::LoanedStateInterface> state_loans;
+    for (const std::string& full_name : controller_.state_interface_configuration().names) {
+      const std::size_t slash = full_name.rfind('/');
+      hardware_interface::InterfaceInfo info;
+      info.name = full_name.substr(slash + 1);
+      info.data_type = "double";
+      info.initial_value = "0.0";
+      state_storage_.push_back(std::make_shared<hardware_interface::StateInterface>(
+          hardware_interface::InterfaceDescription(full_name.substr(0, slash), info)));
+      state_loans.emplace_back(state_storage_.back(), nullptr);
+    }
+    controller_.assign_interfaces({}, std::move(state_loans));
+    ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  }
+
+  /**
+   * @brief Sets the value the hardware reports for a joint state interface.
+   * @param interface Interface name, e.g. position or effort.
+   */
+  void set_state(const std::string& joint, const std::string& interface, const double value)
+  {
+    for (const hardware_interface::StateInterface::SharedPtr& state : state_storage_) {
+      if (state->get_name() == joint + "/" + interface) {
+        ASSERT_TRUE(state->set_value(value));
+        return;
+      }
+    }
+    FAIL() << "State interface not claimed: " << joint << "/" << interface;
+  }
+
+  /**
+   * @brief Runs updates until a message stamped by one of them arrives on the topic.
+   * @tparam Msg Message type with a header.
+   * @return The first such message, or nothing if none arrived within 5 s.
+   */
+  template <typename Msg>
+  std::optional<Msg> receive(const std::string& topic)
+  {
+    const rclcpp::Node::SharedPtr listener = std::make_shared<rclcpp::Node>("listener");
+    const rclcpp::Time since = controller_.get_node()->now();
+    std::optional<Msg> received;
+    const typename rclcpp::Subscription<Msg>::SharedPtr subscription =
+        listener->create_subscription<Msg>(topic, rclcpp::SystemDefaultsQoS(), [&received, &since](const Msg& msg) {
+          if (!received && (rclcpp::Time(msg.header.stamp, RCL_ROS_TIME) >= since)) {
+            received = msg;
+          }
+        });
+    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!received && (std::chrono::steady_clock::now() < deadline)) {
+      EXPECT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(0.01)),
+                controller_interface::return_type::OK);
+      rclcpp::spin_some(listener);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return received;
+  }
+
+  // the interfaces must outlive the loans handed to the controller
+  std::vector<hardware_interface::StateInterface::SharedPtr> state_storage_;
+};
+
+namespace
+{
+/// @brief Expects a point message to match a position.
+void expect_point(const geometry_msgs::msg::PointStamped& msg, const std::string& frame_id,
+                  const Eigen::Vector3d& position)
+{
+  EXPECT_EQ(msg.header.frame_id, frame_id);
+  EXPECT_NEAR(msg.point.x, position.x(), 1e-9);
+  EXPECT_NEAR(msg.point.y, position.y(), 1e-9);
+  EXPECT_NEAR(msg.point.z, position.z(), 1e-9);
+}
+
+/// @brief Expects a wrench message to match a force and a torque, each component within the tolerance.
+void expect_wrench(const geometry_msgs::msg::WrenchStamped& msg, const std::string& frame_id,
+                   const Eigen::Vector3d& force, const Eigen::Vector3d& torque, const double tolerance = 1e-6)
+{
+  EXPECT_EQ(msg.header.frame_id, frame_id);
+  EXPECT_NEAR(msg.wrench.force.x, force.x(), tolerance);
+  EXPECT_NEAR(msg.wrench.force.y, force.y(), tolerance);
+  EXPECT_NEAR(msg.wrench.force.z, force.z(), tolerance);
+  EXPECT_NEAR(msg.wrench.torque.x, torque.x(), tolerance);
+  EXPECT_NEAR(msg.wrench.torque.y, torque.y(), tolerance);
+  EXPECT_NEAR(msg.wrench.torque.z, torque.z(), tolerance);
+}
+}  // namespace
+
+TEST_F(ForceTorqueBroadcasterPublishTest, PublishesSensorPositionInTheBase)
+{
+  activate({
+      { "sensor_names", std::vector<std::string>{ "left" } },
+      { "sensors.left.sensor_frame", "left_flange" },
+      { "sensors.left.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
+  });
+  constexpr double kQuarterTurn = 0.5 * std::numbers::pi;
+  set_state("torso_joint", "position", kQuarterTurn);
+  set_state("left_joint", "position", kQuarterTurn);
+
+  const std::optional<geometry_msgs::msg::PointStamped> msg = receive<geometry_msgs::msg::PointStamped>("/ftb/left/"
+                                                                                                        "position");
+  ASSERT_TRUE(msg);
+  // flange at Rz * (0, 0.2, 0), the offset turned by Rz * Ry onto +y
+  expect_point(*msg, "base_link", Eigen::Vector3d(-0.2, 0.1, 0.0));
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, PublishesSensorPositionInAnotherArm)
+{
+  activate({
+      { "reference_frame", "left_flange" },
+      { "sensor_names", std::vector<std::string>{ "right" } },
+      { "sensors.right.sensor_frame", "right_flange" },
+  });
+  // neither the shared torso nor the sensor orientation changes the relative position
+  set_state("torso_joint", "position", 1.0);
+  set_state("right_joint", "position", 0.5 * std::numbers::pi);
+
+  const std::optional<geometry_msgs::msg::PointStamped> msg = receive<geometry_msgs::msg::PointStamped>("/ftb/right/"
+                                                                                                        "position");
+  ASSERT_TRUE(msg);
+  expect_point(*msg, "left_flange", Eigen::Vector3d(0.0, -0.4, 0.0));
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, PublishesExternalTorques)
+{
+  activate(kTwoSensors);
+  // the left flange mass then sits 0.1 m along +x of its joint, gravity pulls it about +y
+  set_state("left_joint", "position", 0.5 * std::numbers::pi);
+  set_state("torso_joint", "effort", 1.0);
+  set_state("left_joint", "effort", 2.0);
+  set_state("right_joint", "effort", 3.0);
+
+  const std::optional<duatic_controller_msgs::msg::MeasuredTorques> msg =
+      receive<duatic_controller_msgs::msg::MeasuredTorques>("/ftb/external_torques");
+  ASSERT_TRUE(msg);
+  EXPECT_EQ(msg->joints, (std::vector<std::string>{ "torso_joint", "left_joint", "right_joint" }));
+  ASSERT_EQ(msg->torques.size(), 3u);
+  // external torques are gravity minus measured
+  EXPECT_NEAR(msg->torques[0], -1.0, 1e-9);
+  EXPECT_NEAR(msg->torques[1], -2.0 - 1.0 * 9.81 * 0.1, 1e-9);
+  EXPECT_NEAR(msg->torques[2], -3.0, 1e-9);
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, RunsWithIntrospectionAcrossReconfiguration)
+{
+  std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+  parameters.emplace_back("enable_introspection", true);
+  init(parameters);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+
+  // configuring again registers the resized q_ and tau_ anew
+  configure_and_activate();
+  set_state("left_joint", "effort", 2.0);
+  const std::optional<duatic_controller_msgs::msg::MeasuredTorques> msg =
+      receive<duatic_controller_msgs::msg::MeasuredTorques>("/ftb/external_torques");
+  ASSERT_TRUE(msg);
+  EXPECT_NEAR(msg->torques[1], -2.0, 1e-9);
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesForceAboutTheSensorPointByLeastSquares)
+{
+  activate(
+      {
+          { "sensor_names", std::vector<std::string>{ "tool" } },
+          { "sensors.tool.sensor_frame", "tool" },
+          { "sensors.tool.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
+      },
+      kSixJointUrdf);
+  // a force of 1 N along x at 0.1 m above the joints loads px and, through its lever, ry
+  set_state("px", "effort", -1.0);
+  set_state("ry", "effort", -0.1);
+
+  const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/tool/"
+                                                                                                          "wrench");
+  ASSERT_TRUE(msg);
+  expect_wrench(*msg, "base_link", Eigen::Vector3d(1.0, 0.0, 0.0), Eigen::Vector3d::Zero());
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesWrenchInReferenceFrameAxesByMinimumNorm)
+{
+  // a negligible damping, as the flange lever arm keeps the torque pivots far above lambda
+  activate({
+      { "sensor_names", std::vector<std::string>{ "left" } },
+      { "sensors.left.sensor_frame", "left_flange" },
+      { "lambda_regularization", 1e-9 },
+  });
+  // the torso turns the left joint axis onto -x of the base
+  set_state("torso_joint", "position", 0.5 * std::numbers::pi);
+  set_state("left_joint", "effort", -2.0);
+
+  const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/left/"
+                                                                                                          "wrench");
+  ASSERT_TRUE(msg);
+  expect_wrench(*msg, "base_link", Eigen::Vector3d::Zero(), Eigen::Vector3d(-2.0, 0.0, 0.0));
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, SplitsEvenlyBetweenEquivalentSensors)
+{
+  // a negligible damping, as the flange lever arm keeps the torque pivots far above lambda
+  activate({
+      { "sensor_names", std::vector<std::string>{ "a", "b" } },
+      { "sensors.a.sensor_frame", "left_flange" },
+      { "sensors.b.sensor_frame", "left_flange" },
+      { "lambda_regularization", 1e-9 },
+  });
+  set_state("left_joint", "effort", -2.0);
+
+  for (const std::string topic : { "/ftb/a/wrench", "/ftb/b/wrench" }) {
+    const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>(topic);
+    ASSERT_TRUE(msg) << topic;
+    expect_wrench(*msg, "base_link", Eigen::Vector3d::Zero(), Eigen::Vector3d(0.0, 1.0, 0.0));
+  }
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, DampsTorquePivotsAtTheFloor)
+{
+  constexpr double kLambda = 1e-4;
+  activate({
+      { "reference_frame", "torso" },
+      { "sensor_names", std::vector<std::string>{ "left" } },
+      { "sensors.left.sensor_frame", "left_flange" },
+      { "lambda_regularization", kLambda },
+  });
+  set_state("left_joint", "effort", -2.0);
+
+  const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/left/"
+                                                                                                          "wrench");
+  ASSERT_TRUE(msg);
+  // the only active joint passes through the sensor point, so its pivot sits at the floor 100 * lambda
+  constexpr double kPivot = 100.0 * kLambda;
+  constexpr double kDamping = kPivot / (kPivot + kLambda * kLambda / (kPivot + kLambda));
+  expect_wrench(*msg, "torso", Eigen::Vector3d::Zero(), Eigen::Vector3d(0.0, 2.0 * kDamping, 0.0));
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, LoopSensorIgnoresSharedJoints)
+{
+  activate({
+      { "reference_frame", "left_flange" },
+      { "sensor_names", std::vector<std::string>{ "right" } },
+      { "sensors.right.sensor_frame", "right_flange" },
+  });
+  // a torque about y between both flanges; the torso is shared and does not take part
+  set_state("torso_joint", "position", 1.0);
+  set_state("torso_joint", "effort", 5.0);
+  set_state("left_joint", "effort", 1.5);
+  set_state("right_joint", "effort", -1.5);
+
+  const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/right/"
+                                                                                                          "wrench");
+  ASSERT_TRUE(msg);
+  // both joint axes pass through the sensor point, so the torque sits at the floor bias of at most (1 / 100)^2
+  expect_wrench(*msg, "left_flange", Eigen::Vector3d::Zero(), Eigen::Vector3d(0.0, 1.5, 0.0), 1.5 * 1e-4);
+}
