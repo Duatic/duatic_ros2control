@@ -25,6 +25,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -36,8 +37,8 @@
 // ROS2
 #include <realtime_tools/realtime_publisher.hpp>
 
-#include <Eigen/Core>         // NOLINT(build/include_order)
-#include <Eigen/Eigenvalues>  // NOLINT(build/include_order)
+#include <Eigen/Core>      // NOLINT(build/include_order)
+#include <Eigen/Cholesky>  // NOLINT(build/include_order)
 
 // Pinocchio
 #include <pinocchio/multibody/data.hpp>
@@ -84,8 +85,8 @@ public:
 
   /**
    * @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_configure
-   * @note Fails if a frame is unknown, a sensor has no joint to the reference frame, or a joint is not 1-DOF with
-   *       a single position, e.g. a continuous joint.
+   * @note Fails if the robot description cannot be loaded, a frame is unknown, a sensor has no joint to the
+   *       reference frame, or a joint is not 1-DOF with a single position, e.g. a continuous joint.
    */
   controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State& previous_state) override;
 
@@ -126,6 +127,15 @@ private:
     PointStamped position_msg;  // sensor point in reference_frame
   };
 
+  /// @brief Minimum period [ms] between log messages of the same kind from update(), i.e. at most 10 Hz.
+  static constexpr std::int64_t kUpdateLogThrottlePeriodMs = 100;
+
+  /**
+   * @brief Lower level of the torque scaling lengths per min_lever_arm.
+   * @note Bounds the damping of torque directions to a relative (1 / 100)^2 for sensors with a revolute chain joint.
+   */
+  static constexpr double kTorqueFloorPerMinLeverArm = 100.0;
+
   /// @brief Whether the joint torques determine the wrenches, found in on_configure().
   enum class WrenchProblem
   {
@@ -155,6 +165,7 @@ private:
   // topic publication timing
   rclcpp::Duration topics_pub_period_{ 0, 0 };  // zero if disabled
   rclcpp::Time topics_pub_next_time_{ 0, 0, RCL_ROS_TIME };
+  bool topics_pub_start_pending_ = false;  // the next update publishes and starts the timing
 
   Eigen::VectorXd q_;    // measured joint positions
   Eigen::VectorXd tau_;  // measured joint torques, after compensate_dynamics() the torques applied from outside
@@ -167,10 +178,10 @@ private:
   Eigen::VectorXd torque_residuals_;  // active joint torques the wrenches do not explain
   double residual_norm_ = 0.0;        // norm of torque_residuals_, an indication of the estimation quality
   Eigen::MatrixXd solver_matrix_;     // Gram matrix of the smaller dimension, lower triangle
-  Eigen::VectorXd solver_vector_;     // right-hand side, then solution
-  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver_eigen_;  // of solver_matrix_
-  Eigen::VectorXd solver_workspace_;
-  Eigen::VectorXd wrenches_;  // per sensor: force, then torque about the sensor point, reference_frame axes
+  double solver_damping_ = 0.0;       // [m^2] min_lever_arm squared, added to every eigenvalue of solver_matrix_
+  Eigen::LLT<Eigen::MatrixXd, Eigen::Lower> solver_llt_;  // reads only the lower triangle of solver_matrix_
+  Eigen::VectorXd joint_space_solution_;  // v of the underdetermined problem, w = J v; empty if overdetermined
+  Eigen::VectorXd wrenches_;              // per sensor: force, then torque about the sensor point, reference_frame axes
 
   /// @brief Registers q_ and tau_ per joint and residual_norm_ for ros2_control introspection, if enabled in params_.
   void register_introspection();
@@ -203,23 +214,30 @@ private:
    */
   void assemble_wrench_problem();
 
-  /// @brief Computes torque_residuals_ and residual_norm_ of the still scaled wrenches_.
+  /**
+   * @brief Solves (solver_matrix_ + solver_damping_ * I) x = vector in place.
+   * @param vector Right-hand side of the solver size, overwritten by x.
+   * @pre The lower triangle of solver_matrix_ holds a Gram matrix of the solver size; it is overwritten.
+   */
+  void solve_damped(Eigen::Ref<Eigen::VectorXd> vector);
+
+  /// @brief Computes torque_residuals_ and residual_norm_ of the still scaled wrenches_, if introspection is enabled.
   void evaluate_residual();
 
   /// @brief Scales the torques in wrenches_ back from force units.
   void unscale_torques();
 
   /**
-   * @brief Estimates wrenches_ as the minimum norm least squares fit of the active joint torques.
+   * @brief Estimates wrenches_ fitting the active joint torques, each direction weighted by its accuracy.
    * @pre 6 * sensors <= active joints, and update_model() and compensate_dynamics() ran for q_.
-   * @note Unobservable wrench directions are zero; weakly sensed ones are damped smoothly.
+   * @note Directions sensed through lever arms below min_lever_arm fade out smoothly; unobservable ones are zero.
    */
   void estimate_overdetermined_wrenches();
 
   /**
-   * @brief Estimates wrenches_ as the minimum norm least squares fit of the active joint torques.
+   * @brief Estimates wrenches_ fitting the active joint torques, each direction weighted by its accuracy.
    * @pre 6 * sensors > active joints, and update_model() and compensate_dynamics() ran for q_.
-   * @note Unobservable wrench directions are zero; weakly sensed ones are damped smoothly.
+   * @note Directions sensed through lever arms below min_lever_arm fade out smoothly; unobservable ones are zero.
    */
   void estimate_underdetermined_wrenches();
 

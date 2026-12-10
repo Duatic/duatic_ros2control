@@ -87,7 +87,7 @@ Activate the controller and subscribe to the following topics:
 | `sensor_names` | Names of the virtual sensors, used in the topic names | - | Unique, may not be empty |
 | `sensors.<name>.sensor_frame` | Frame the sensor is attached to | - | May not be empty |
 | `sensors.<name>.sensor_position` | Sensor point in `sensor_frame` [m] | `[0, 0, 0]` | 3 values |
-| `lambda_regularization` | Minimum eigenvalue of the wrench solve [m²] | 0.0001 | > 0 |
+| `min_lever_arm` | Lever arm below which wrench directions fade out, about the joint torque noise per expected force [m] | 0.001 | > 0 |
 | `topic_prefix` | Prefix of all topics | controller name | - |
 | `sensor_wrench_suffix` | Suffix of the wrench topics | `wrench` | - |
 | `sensor_position_suffix` | Suffix of the sensor position topics | `position` | - |
@@ -99,10 +99,10 @@ Activate the controller and subscribe to the following topics:
 
 * Only the joints between `reference_frame` and a sensor contribute; joints shared by both cancel out.
   The configure log lists the joints of each sensor and whether the joints over- or underdetermine the wrenches.
-* The estimate is the smallest wrench that best fits the joint torques (pseudo-inverse).
+* The estimate fits the joint torques, weighting each wrench direction by how accurately the joints sense it.
   Wrench directions the joints cannot sense read zero.
-* Near singularities, weakly sensed wrench directions are damped smoothly towards zero.
-  A larger `lambda_regularization` damps more, a smaller one lets more noise through.
+* Directions sensed through lever arms below `min_lever_arm` fade out smoothly; a prismatic joint counts as 1 m.
+  Set it to the joint torque noise per expected force, e.g. 0.1 Nm / 100 N = 1 mm.
 * Only gravity is compensated: fast motions show up as wrench.
 * With `enable_introspection`, `wrench_residual_norm` indicates the quality of the estimate.
   It is the norm of the joint torques the estimated wrenches do not explain.

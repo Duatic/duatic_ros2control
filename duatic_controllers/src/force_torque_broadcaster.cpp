@@ -42,42 +42,6 @@
 
 namespace duatic::controllers
 {
-namespace
-{
-// squared lower level of the torque scaling lengths per lambda_regularization;
-// bounds the damping of torque directions to a relative (1 / 100)^2 for any lambda
-constexpr double kTorqueFloorPerLambda = 100.0;
-
-/**
- * @brief Solves A x = b by the pseudo-inverse of A, raising weak eigenvalues smoothly to at least lambda.
- * @param A Symmetric matrix, only its lower triangle is read.
- * @param lambda Minimum eigenvalue, in the units of A.
- * @param x Right-hand side b on entry, solution on return.
- * @param solver Eigensolver preallocated for the size of A.
- * @param workspace Workspace.
- * @pre A is square, and x and workspace have its size.
- */
-void solve_damped_pseudo_inverse(const Eigen::MatrixXd& A, const double lambda, Eigen::VectorXd& x,
-                                 Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd>& solver, Eigen::VectorXd& workspace)
-{
-  assert((A.rows() == x.size()) && (A.cols() == x.size()) && "A must be square and match x");
-  assert((workspace.size() == x.size()) && "workspace size");
-
-  solver.compute(A);
-  assert((solver.info() == Eigen::Success) && "eigendecomposition did not converge");
-  const Eigen::MatrixXd& eigenvectors = solver.eigenvectors();
-  const Eigen::VectorXd& eigenvalues = solver.eigenvalues();
-
-  // d + lambda^2 / (d + lambda) is lambda at d = 0 and fades to d for d >> lambda
-  workspace.noalias() = eigenvectors.transpose() * x;
-  for (Eigen::Index i = 0; i < x.size(); i++) {
-    const double d = std::max(eigenvalues[i], 0.0);
-    workspace[i] /= d + lambda * lambda / (d + lambda);
-  }
-  x.noalias() = eigenvectors * workspace;
-}
-}  // namespace
-
 ForceTorqueBroadcaster::ForceTorqueBroadcaster()
   : controller_interface::ControllerInterface(), params_(std::make_shared<force_torque_broadcaster::Params>())
 {
@@ -120,7 +84,10 @@ controller_interface::CallbackReturn
 ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
   // the sensors reference params_, which the update below replaces
-  sensors_.clear();
+  sensors_.clear();  // including their publishers
+  // an error transition skips on_cleanup(); drop the publisher a disabled topic_pub_frequency would not replace
+  external_torques_pub_realtime_.reset();
+  external_torques_pub_.reset();
   // an error transition skips on_cleanup(); unregister with the previous params_, before they get replaced
   unregister_introspection();
 
@@ -265,12 +232,14 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
   torque_residuals_ = Eigen::VectorXd::Zero(joint_size);
   const Eigen::Index solver_size = std::min(wrench_size, joint_size);
   solver_matrix_ = Eigen::MatrixXd::Zero(solver_size, solver_size);
-  solver_vector_ = Eigen::VectorXd::Zero(solver_size);
-  solver_eigen_ = Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd>(solver_size);
-  solver_workspace_ = Eigen::VectorXd::Zero(solver_size);
+  // only the underdetermined problem solves over the joints
+  joint_space_solution_ = Eigen::VectorXd::Zero((wrench_problem_ == WrenchProblem::kUnderdetermined) ? joint_size : 0);
+  solver_llt_ = Eigen::LLT<Eigen::MatrixXd, Eigen::Lower>(solver_size);
   wrenches_ = Eigen::VectorXd::Zero(wrench_size);
   residual_norm_ = 0.0;
-  min_torque_scaling_length2_ = kTorqueFloorPerLambda * params_->lambda_regularization;
+  solver_damping_ = params_->min_lever_arm * params_->min_lever_arm;
+  const double min_torque_scaling_length = kTorqueFloorPerMinLeverArm * params_->min_lever_arm;
+  min_torque_scaling_length2_ = min_torque_scaling_length * min_torque_scaling_length;
 
   // the angular norm counts the revolute chain joints, so it is the same in every configuration, e.g. the neutral q_
   update_model();
@@ -335,9 +304,8 @@ ForceTorqueBroadcaster::on_cleanup([[maybe_unused]] const rclcpp_lifecycle::Stat
 controller_interface::CallbackReturn
 ForceTorqueBroadcaster::on_activate([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
-  // publish the topics on the first update, never if disabled
-  topics_pub_next_time_ =
-      (topics_pub_period_ > rclcpp::Duration(0, 0)) ? get_node()->now() : rclcpp::Time::max(RCL_ROS_TIME);
+  // publish the topics on the first update, timed by the update clock, never if disabled
+  topics_pub_start_pending_ = (topics_pub_period_ > rclcpp::Duration(0, 0));
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
@@ -360,7 +328,14 @@ controller_interface::return_type ForceTorqueBroadcaster::update(const rclcpp::T
 
   // publish the topics at the requested frequency, but not faster than the update rate
   assert((time.get_clock_type() == RCL_ROS_TIME) && "time provided by the wrong time source");
-  if (time >= topics_pub_next_time_) {
+  if (topics_pub_start_pending_) {
+    topics_pub_next_time_ = time;
+    topics_pub_start_pending_ = false;
+  }
+  // compare times only when enabled: times of different clock types throw
+  assert(((topics_pub_period_ == rclcpp::Duration(0, 0)) || (time + topics_pub_period_ >= topics_pub_next_time_)) &&
+         "time must not run backwards");
+  if ((topics_pub_period_ > rclcpp::Duration(0, 0)) && (time >= topics_pub_next_time_)) {
     publish_wrenches(time);
     publish_external_torques(time);
     topics_pub_next_time_ = std::max(time, topics_pub_next_time_ + topics_pub_period_);
@@ -374,7 +349,7 @@ void ForceTorqueBroadcaster::register_introspection()
   if (!params_->enable_introspection) {
     return;
   }
-  RCLCPP_INFO(get_node()->get_logger(), "Configuring ROS2control Introspection for joint positions, torques and the "
+  RCLCPP_INFO(get_node()->get_logger(), "Configuring ros2_control introspection for joint positions, torques and the "
                                         "wrench residual.");
   for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
     const Eigen::Index idx = static_cast<Eigen::Index>(j) - 1;
@@ -389,7 +364,7 @@ void ForceTorqueBroadcaster::unregister_introspection()
   if (!params_->enable_introspection) {
     return;
   }
-  RCLCPP_DEBUG(get_node()->get_logger(), "Unconfiguring ROS2control Introspection.");
+  RCLCPP_DEBUG(get_node()->get_logger(), "Unconfiguring ros2_control introspection.");
   // BUGFIX IN ROS2CONTROL ! UNREGISTER_ROS2_CONTROL_INTROSPECTION uses DEFAULT_REGISTRY_KEY unqualified
   using hardware_interface::DEFAULT_REGISTRY_KEY;
   for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
@@ -407,7 +382,8 @@ bool ForceTorqueBroadcaster::read_states()
     for (double& state : *states) {
       const std::optional<double> value = duatic::controllers::compat::try_get_value(*interface_iter);
       if (!value) {
-        RCLCPP_ERROR(get_node()->get_logger(), "State interface '%s' has no value", interface_iter->get_name().c_str());
+        RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), kUpdateLogThrottlePeriodMs,
+                              "State interface '%s' has no value", interface_iter->get_name().c_str());
         return false;
       }
       state = *value;
@@ -480,10 +456,8 @@ void ForceTorqueBroadcaster::estimate_overdetermined_wrenches()
   // J J^T w = J tau, over the wrenches
   solver_matrix_.triangularView<Eigen::Lower>().setZero();
   solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_);
-  solver_vector_.noalias() = jacobians_ * active_tau_;
-  solve_damped_pseudo_inverse(solver_matrix_, params_->lambda_regularization, solver_vector_, solver_eigen_,
-                              solver_workspace_);
-  wrenches_ = solver_vector_;
+  wrenches_.noalias() = jacobians_ * active_tau_;
+  solve_damped(wrenches_);
   evaluate_residual();
   unscale_torques();
 }
@@ -494,16 +468,27 @@ void ForceTorqueBroadcaster::estimate_underdetermined_wrenches()
   // J^T J v = tau, then w = J v, over the joints
   solver_matrix_.triangularView<Eigen::Lower>().setZero();
   solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_.transpose());
-  solver_vector_ = active_tau_;
-  solve_damped_pseudo_inverse(solver_matrix_, params_->lambda_regularization, solver_vector_, solver_eigen_,
-                              solver_workspace_);
-  wrenches_.noalias() = jacobians_ * solver_vector_;
+  joint_space_solution_ = active_tau_;
+  solve_damped(joint_space_solution_);
+  wrenches_.noalias() = jacobians_ * joint_space_solution_;
   evaluate_residual();
   unscale_torques();
 }
 
+void ForceTorqueBroadcaster::solve_damped(Eigen::Ref<Eigen::VectorXd> vector)
+{
+  assert((solver_damping_ > 0.0) && "the damping keeps the solver matrix positive definite");
+  solver_matrix_.diagonal().array() += solver_damping_;
+  solver_llt_.compute(solver_matrix_);
+  assert((solver_llt_.info() == Eigen::Success) && "the damped solver matrix must be positive definite");
+  solver_llt_.solveInPlace(vector);
+}
+
 void ForceTorqueBroadcaster::evaluate_residual()
 {
+  if (!params_->enable_introspection) {
+    return;  // its only consumer
+  }
   torque_residuals_.noalias() = jacobians_.transpose() * wrenches_;
   torque_residuals_ -= active_tau_;
   residual_norm_ = torque_residuals_.norm();

@@ -109,6 +109,19 @@ std::string six_joint_arms_urdf(const std::vector<std::string>& prefixes)
   return urdf + "</robot>";
 }
 
+// Revolute z, x, z joints, all at the origin of the massless tool; z and z coincide at wrist_2 = 0
+constexpr char kSphericalWristUrdf[] = R"(<?xml version="1.0"?>
+<robot name="spherical_wrist">
+  <link name="base_link"/><link name="l1"/><link name="l2"/><link name="tool"/>
+  <joint name="wrist_1" type="revolute"><parent link="base_link"/><child link="l1"/><axis xyz="0 0 1"/>
+    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
+  <joint name="wrist_2" type="revolute"><parent link="l1"/><child link="l2"/><axis xyz="1 0 0"/>
+    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
+  <joint name="wrist_3" type="revolute"><parent link="l2"/><child link="tool"/><axis xyz="0 0 1"/>
+    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
+</robot>
+)";
+
 const std::vector<rclcpp::Parameter> kTwoSensors = {
   { "sensor_names", std::vector<std::string>{ "left", "right" } },
   { "sensors.left.sensor_frame", "left_flange" },
@@ -558,11 +571,11 @@ TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesOverdeterminedForceAboutTheSe
 
 TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesUnderdeterminedWrenchInReferenceFrameAxes)
 {
-  // a negligible damping, as the flange lever arm keeps the torque eigenvalues far above lambda
+  // a negligible damping, as the flange lever arm is far above min_lever_arm
   activate({
       { "sensor_names", std::vector<std::string>{ "left" } },
       { "sensors.left.sensor_frame", "left_flange" },
-      { "lambda_regularization", 1e-9 },
+      { "min_lever_arm", 1e-5 },
   });
   // the torso turns the left joint axis onto -x of the base
   set_state("torso_joint", "position", 0.5 * std::numbers::pi);
@@ -576,12 +589,12 @@ TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesUnderdeterminedWrenchInRefere
 
 TEST_F(ForceTorqueBroadcasterPublishTest, SplitsEvenlyBetweenEquivalentSensors)
 {
-  // a negligible damping, as the flange lever arm keeps the torque eigenvalues far above lambda
+  // a negligible damping, as the flange lever arm is far above min_lever_arm
   activate({
       { "sensor_names", std::vector<std::string>{ "a", "b" } },
       { "sensors.a.sensor_frame", "left_flange" },
       { "sensors.b.sensor_frame", "left_flange" },
-      { "lambda_regularization", 1e-9 },
+      { "min_lever_arm", 1e-5 },
   });
   set_state("left_joint", "effort", -2.0);
 
@@ -592,23 +605,107 @@ TEST_F(ForceTorqueBroadcasterPublishTest, SplitsEvenlyBetweenEquivalentSensors)
   }
 }
 
+TEST_F(ForceTorqueBroadcasterPublishTest, AttenuatesEachDirectionBySensingStrength)
+{
+  // every direction sensed by its own joint: forces with strength 1 by px, py, pz, torques by rx, ry, rz
+  constexpr double kMinLeverArm = 1.0;
+  activate(
+      {
+          { "sensor_names", std::vector<std::string>{ "tool" } },
+          { "sensors.tool.sensor_frame", "tool" },
+          { "min_lever_arm", kMinLeverArm },
+      },
+      six_joint_arms_urdf({ "" }));
+  set_state("px", "effort", -1.0);
+  set_state("ry", "effort", -1.0);
+
+  const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/tool/"
+                                                                                                          "wrench");
+  ASSERT_TRUE(msg);
+  // gain s / (s + min_lever_arm^2): a force sensed as strongly as min_lever_arm loses half,
+  // a torque at the floor scaling length 100 * min_lever_arm (plus the RMS lever arm 1) almost nothing
+  constexpr double kDamping = kMinLeverArm * kMinLeverArm;
+  constexpr double kTorqueStrength = 1.0 + (100.0 * kMinLeverArm) * (100.0 * kMinLeverArm);
+  expect_wrench(*msg, "base_link", Eigen::Vector3d(1.0 / (1.0 + kDamping), 0.0, 0.0),
+                Eigen::Vector3d(0.0, kTorqueStrength / (kTorqueStrength + kDamping), 0.0));
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, MinLeverArmSetsTheAttenuation)
+{
+  constexpr double kMinLeverArm = 0.1;
+  activate(
+      {
+          { "sensor_names", std::vector<std::string>{ "tool" } },
+          { "sensors.tool.sensor_frame", "tool" },
+          { "min_lever_arm", kMinLeverArm },
+      },
+      six_joint_arms_urdf({ "" }));
+  set_state("px", "effort", -1.0);
+
+  const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/tool/"
+                                                                                                          "wrench");
+  ASSERT_TRUE(msg);
+  // a ten times shorter min_lever_arm leaves the same force a hundred times less damped
+  constexpr double kDamping = kMinLeverArm * kMinLeverArm;
+  expect_wrench(*msg, "base_link", Eigen::Vector3d(1.0 / (1.0 + kDamping), 0.0, 0.0), Eigen::Vector3d::Zero());
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, StaysBoundedAndContinuousThroughASingularity)
+{
+  constexpr double kMinLeverArm = 0.001;
+  activate(
+      {
+          { "sensor_names", std::vector<std::string>{ "tool" } },
+          { "sensors.tool.sensor_frame", "tool" },
+          { "min_lever_arm", kMinLeverArm },
+      },
+      kSphericalWristUrdf);
+  // noise on wrist_3 only, which no wrench explains while wrist_1 and wrist_3 coincide
+  constexpr double kNoise = 0.1;
+  set_state("wrist_3", "effort", -kNoise);
+
+  // the torques are scaled by the floor length; the gain sqrt(s) / (s + min_lever_arm^2) peaks at 1 / (2 min_lever_arm)
+  constexpr double kScalingLength = 100.0 * kMinLeverArm;
+  constexpr double kBound = kScalingLength * kNoise / (2.0 * kMinLeverArm);
+  const auto torque_at = [this](const double wrist_2) {
+    set_state("wrist_2", "position", wrist_2);
+    const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/tool/"
+                                                                                                            "wrench");
+    EXPECT_TRUE(msg);
+    return msg ? Eigen::Vector3d(msg->wrench.torque.x, msg->wrench.torque.y, msg->wrench.torque.z) :
+                 Eigen::Vector3d::Zero();
+  };
+
+  // at the singularity, the best fit shares the noise between the coinciding joints
+  const Eigen::Vector3d singular = torque_at(0.0);
+  constexpr double kStrength = 2.0 * kScalingLength * kScalingLength;
+  EXPECT_TRUE(singular.isApprox(
+      Eigen::Vector3d(0.0, 0.0, kNoise * kScalingLength * kScalingLength / (kStrength + kMinLeverArm * kMinLeverArm)),
+      1e-9))
+      << singular.transpose();
+  for (const double wrist_2 : { 1e-3, 1e-2, 3e-2, 1e-1 }) {
+    EXPECT_LE(torque_at(wrist_2).norm(), kBound) << wrist_2;
+  }
+  EXPECT_LT((torque_at(1e-6) - singular).norm(), 1e-3);
+}
+
 TEST_F(ForceTorqueBroadcasterPublishTest, DampsTorquesAtTheFloor)
 {
-  constexpr double kLambda = 1e-4;
+  constexpr double kMinLeverArm = 0.001;
   activate({
       { "reference_frame", "torso" },
       { "sensor_names", std::vector<std::string>{ "left" } },
       { "sensors.left.sensor_frame", "left_flange" },
-      { "lambda_regularization", kLambda },
+      { "min_lever_arm", kMinLeverArm },
   });
   set_state("left_joint", "effort", -2.0);
 
   const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/left/"
                                                                                                           "wrench");
   ASSERT_TRUE(msg);
-  // the only active joint passes through the sensor point, so its eigenvalue sits at the floor 100 * lambda
-  constexpr double kEigenvalue = 100.0 * kLambda;
-  constexpr double kDamping = kEigenvalue / (kEigenvalue + kLambda * kLambda / (kEigenvalue + kLambda));
+  // the only active joint passes through the sensor point, so its lever arm sits at the floor 100 * min_lever_arm
+  constexpr double kEigenvalue = (100.0 * kMinLeverArm) * (100.0 * kMinLeverArm);
+  constexpr double kDamping = kEigenvalue / (kEigenvalue + kMinLeverArm * kMinLeverArm);
   expect_wrench(*msg, "torso", Eigen::Vector3d::Zero(), Eigen::Vector3d(0.0, 2.0 * kDamping, 0.0));
 }
 
@@ -694,7 +791,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, MinimizesTheJointTorqueErrorWhenOverde
           { "reference_frame", "left_tool" },
           { "sensor_names", std::vector<std::string>{ "right" } },
           { "sensors.right.sensor_frame", "right_tool" },
-          { "lambda_regularization", 1e-9 },
+          { "min_lever_arm", 1e-5 },
       },
       six_joint_arms_urdf({ "left_", "right_" }));
 

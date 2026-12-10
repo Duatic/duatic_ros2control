@@ -50,10 +50,10 @@ force_torque_broadcaster:
         validation:
           fixed_size<>: [3]
 
-  lambda_regularization:
+  min_lever_arm:
     type: double
-    default_value: 0.0001
-    description: "Minimum eigenvalue [m^2] of the wrench solve, to which weak directions are raised smoothly."
+    default_value: 0.001
+    description: "Lever arm [m] below which wrench directions fade out, about the joint torque noise per expected force."
     validation:
       gt<>: [0.0]
 
