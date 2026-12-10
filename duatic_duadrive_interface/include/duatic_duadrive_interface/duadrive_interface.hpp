@@ -39,9 +39,9 @@
 #include "hardware_interface/system_interface.hpp"
 
 // sdk
-#include <duatic_duadrive_sdk/v1/duadrive.hpp>
+#include <ecat_sdk_master/EthercatMasterSingleton.hpp>
+#include <rsl_drive_sdk/Drive.hpp>
 
-#include "duatic_duadrive_interface/ethercat_bus_singleton.hpp"
 #include "duatic_duadrive_interface/travel_range.hpp"
 #include "duatic_duadrive_interface/duadrive_utils.hpp"
 #include "duatic_duadrive_interface/duadrive_interface_base.hpp"
@@ -100,17 +100,17 @@ public:
   bool write_pending_brake_target() final;
 
 private:
-  EthercatBusSingleton::Handle ecat_bus_handle_;
-  std::shared_ptr<duadrive_sdk::v1::DuaDrive> drive_;
+  ecat_master::EthercatMasterSingleton::Handle ecat_master_handle_;
+  rsl_drive_sdk::DriveEthercatDevice::SharedPtr drive_;
 
-  std::optional<duadrive_sdk::v1::Statusword> last_status_word_;
-  duadrive_sdk::v1::BrakeState current_brake_state_{ duadrive_sdk::v1::BrakeState::Engaged };
+  rsl_drive_sdk::Statusword last_status_word_;
+  rsl_drive_sdk::BrakeState current_brake_state_{ rsl_drive_sdk::BrakeState::Engaged };
   TravelRange motor_travel_;
 
   float configured_gear_ratio_{ 0.0 };
   int current_target_brake_state{ 0 };
   // Brake target waiting for write_pending_brake_target(), the latest command wins
-  std::optional<duadrive_sdk::v1::BrakeState> pending_brake_target_;
+  std::optional<rsl_drive_sdk::BrakeState> pending_brake_target_;
 
   // Gets called when the bus startup has been finished but before going into the RT loop
   void on_bus_startup_finished();
