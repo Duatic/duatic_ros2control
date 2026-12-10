@@ -92,7 +92,7 @@ hardware_interface::CallbackReturn DuaDriveInterfaceMock::deactivate()
 hardware_interface::return_type DuaDriveInterfaceMock::read([[maybe_unused]] const rclcpp::Time& time,
                                                             [[maybe_unused]] const rclcpp::Duration& period)
 {
-  last_reading_update_ = std::chrono::system_clock::now();
+  last_reading_update_ = duadrive_sdk::v1::Clock::now();
   return hardware_interface::return_type::OK;
 }
 
@@ -106,7 +106,7 @@ hardware_interface::return_type DuaDriveInterfaceMock::write([[maybe_unused]] co
   state_.joint_freeze_mode_commanded = command_.joint_freeze_mode;
   state_.current_drive_mode = active_mode_;
   state_.current_drive_state =
-      error_latched_ ? rsl_drive_sdk::fsm::StateEnum::Error : rsl_drive_sdk::fsm::StateEnum::ControlOp;
+      error_latched_ ? duadrive_sdk::v1::FSMState::Error : duadrive_sdk::v1::FSMState::ControlOp;
 
   // Saturate the commanded torque as the real drive does
   const double joint_torque = get_saturated_joint_torque();
@@ -117,17 +117,17 @@ hardware_interface::return_type DuaDriveInterfaceMock::write([[maybe_unused]] co
   } else {
     const double dt = period.seconds();
     switch (active_mode_) {
-      case rsl_drive_sdk::mode::ModeEnum::Freeze:
+      case duadrive_sdk::v1::ControlMode::Freeze:
         state_.joint_velocity = 0.0;
         state_.joint_acceleration = 0.0;
         break;
-      case rsl_drive_sdk::mode::ModeEnum::JointVelocity:
+      case duadrive_sdk::v1::ControlMode::JointVelocity:
         // Especially support the joint velocity mode where we calculate the position from the last position and the
         // velocity
         state_.joint_velocity = command_.joint_velocity;
         state_.joint_position += command_.joint_velocity * dt;
         break;
-      case rsl_drive_sdk::mode::ModeEnum::JointTorque:
+      case duadrive_sdk::v1::ControlMode::JointTorque:
       {
         state_.joint_velocity *=
             0.999;  // just always remove a tiny little bit of energy from the system before integrating
@@ -150,7 +150,7 @@ hardware_interface::return_type DuaDriveInterfaceMock::write([[maybe_unused]] co
       RCLCPP_ERROR_STREAM(logger_, "Maximum velocity exceeded on joint: " << get_name() << " (" << state_.joint_velocity
                                                                           << " rad/s)");
       error_latched_ = true;
-      state_.current_drive_state = rsl_drive_sdk::fsm::StateEnum::Error;
+      state_.current_drive_state = duadrive_sdk::v1::FSMState::Error;
       state_.joint_velocity = 0.0;
       state_.joint_acceleration = 0.0;
     }
