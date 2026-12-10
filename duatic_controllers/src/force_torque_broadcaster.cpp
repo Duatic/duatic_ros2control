@@ -26,15 +26,15 @@
 #include <cassert>
 #include <cmath>
 #include <algorithm>
+#include <numbers>  // NOLINT(build/include_order)
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
 #include <pinocchio/algorithm/check-data.hpp>
+#include <pinocchio/algorithm/compute-all-terms.hpp>
 #include <pinocchio/algorithm/frames.hpp>
-#include <pinocchio/algorithm/jacobian.hpp>
-#include <pinocchio/algorithm/rnea.hpp>  // pinocchio::computeGeneralizedGravity
 #include <pinocchio/parsers/urdf.hpp>
 #include <duatic_controllers/ros2_control_compat.hpp>
 
@@ -58,7 +58,8 @@ controller_interface::InterfaceConfiguration ForceTorqueBroadcaster::state_inter
   assert((robot_model_.names[0] == "universe") && "joint 0 is expected to be Pinocchio's universe joint");
   config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
   // same order as in read_states()
-  for (const char* interface : { hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_EFFORT }) {
+  for (const char* interface :
+       { hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_VELOCITY, hardware_interface::HW_IF_EFFORT }) {
     for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
       config.names.emplace_back(robot_model_.names[j] + "/" + interface);
       RCLCPP_DEBUG(get_node()->get_logger(), "Require state interface %s", config.names.back().c_str());
@@ -224,7 +225,15 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     return controller_interface::CallbackReturn::ERROR;
   }
   q_ = pinocchio::neutral(robot_model_);
+  v_ = Eigen::VectorXd::Zero(robot_model_.nv);
   tau_ = Eigen::VectorXd::Zero(robot_model_.nv);
+  previous_v_ = Eigen::VectorXd::Zero(robot_model_.nv);
+  previous_mass_matrix_ = Eigen::MatrixXd::Zero(robot_model_.nv, robot_model_.nv);
+  previous_torque_balance_ = Eigen::VectorXd::Zero(robot_model_.nv);
+  velocity_change_ = Eigen::VectorXd::Zero(robot_model_.nv);
+  inertial_tau_ = Eigen::VectorXd::Zero(robot_model_.nv);
+  external_tau_ = Eigen::VectorXd::Zero(robot_model_.nv);
+  external_tau_cutoff_ = 2.0 * std::numbers::pi * params_->external_torque_bandwidth;
   reference_jacobian_ = pinocchio::Data::Matrix6x::Zero(6, robot_model_.nv);
   sensor_jacobian_ = pinocchio::Data::Matrix6x::Zero(6, robot_model_.nv);
   jacobians_ = Eigen::MatrixXd::Zero(wrench_size, joint_size);
@@ -304,19 +313,31 @@ ForceTorqueBroadcaster::on_cleanup([[maybe_unused]] const rclcpp_lifecycle::Stat
 controller_interface::CallbackReturn
 ForceTorqueBroadcaster::on_activate([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
-  // publish the topics on the first update, timed by the update clock, never if disabled
-  topics_pub_start_pending_ = (topics_pub_period_ > rclcpp::Duration(0, 0));
+  // start the external torques from the current samples without inertia, exact at standstill
+  if (!read_states()) {
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  update_model();
+  external_tau_ = robot_data_.nle - tau_;
+  previous_v_ = v_;
+  previous_mass_matrix_.triangularView<Eigen::Upper>() = robot_data_.M;
+  previous_torque_balance_ = external_tau_;
+
+  // publish the topics from the first update on
+  topics_pub_next_time_ = get_node()->now();
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
 controller_interface::return_type ForceTorqueBroadcaster::update(const rclcpp::Time& time,
-                                                                 [[maybe_unused]] const rclcpp::Duration& period)
+                                                                 const rclcpp::Duration& period)
 {
+  assert((period >= rclcpp::Duration(0, 0)) && "time must not run backwards");
+  assert((time.get_clock_type() == RCL_ROS_TIME) && "time provided by the wrong time source");
   if (!read_states()) {
     return controller_interface::return_type::ERROR;
   }
   update_model();
-  compensate_dynamics();
+  estimate_external_torques(period);
   switch (wrench_problem_) {
     case WrenchProblem::kOverdetermined:
       estimate_overdetermined_wrenches();
@@ -327,14 +348,7 @@ controller_interface::return_type ForceTorqueBroadcaster::update(const rclcpp::T
   }
 
   // publish the topics at the requested frequency, but not faster than the update rate
-  assert((time.get_clock_type() == RCL_ROS_TIME) && "time provided by the wrong time source");
-  if (topics_pub_start_pending_) {
-    topics_pub_next_time_ = time;
-    topics_pub_start_pending_ = false;
-  }
   // compare times only when enabled: times of different clock types throw
-  assert(((topics_pub_period_ == rclcpp::Duration(0, 0)) || (time + topics_pub_period_ >= topics_pub_next_time_)) &&
-         "time must not run backwards");
   if ((topics_pub_period_ > rclcpp::Duration(0, 0)) && (time >= topics_pub_next_time_)) {
     publish_wrenches(time);
     publish_external_torques(time);
@@ -349,12 +363,12 @@ void ForceTorqueBroadcaster::register_introspection()
   if (!params_->enable_introspection) {
     return;
   }
-  RCLCPP_INFO(get_node()->get_logger(), "Configuring ros2_control introspection for joint positions, torques and the "
-                                        "wrench residual.");
+  RCLCPP_INFO(get_node()->get_logger(), "Configuring ros2_control introspection for joint positions, external "
+                                        "torques and the wrench residual.");
   for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
     const Eigen::Index idx = static_cast<Eigen::Index>(j) - 1;
     REGISTER_ROS2_CONTROL_INTROSPECTION("q_" + robot_model_.names[j], &q_[idx]);
-    REGISTER_ROS2_CONTROL_INTROSPECTION("tau_" + robot_model_.names[j], &tau_[idx]);
+    REGISTER_ROS2_CONTROL_INTROSPECTION("external_tau_" + robot_model_.names[j], &external_tau_[idx]);
   }
   REGISTER_ROS2_CONTROL_INTROSPECTION("wrench_residual_norm", &residual_norm_);
 }
@@ -369,7 +383,7 @@ void ForceTorqueBroadcaster::unregister_introspection()
   using hardware_interface::DEFAULT_REGISTRY_KEY;
   for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
     UNREGISTER_ROS2_CONTROL_INTROSPECTION("q_" + robot_model_.names[j]);
-    UNREGISTER_ROS2_CONTROL_INTROSPECTION("tau_" + robot_model_.names[j]);
+    UNREGISTER_ROS2_CONTROL_INTROSPECTION("external_tau_" + robot_model_.names[j]);
   }
   UNREGISTER_ROS2_CONTROL_INTROSPECTION("wrench_residual_norm");
 }
@@ -378,7 +392,7 @@ bool ForceTorqueBroadcaster::read_states()
 {
   // same order as in state_interface_configuration()
   auto interface_iter = state_interfaces_.begin();
-  for (Eigen::VectorXd* states : { &q_, &tau_ }) {
+  for (Eigen::VectorXd* states : { &q_, &v_, &tau_ }) {
     for (double& state : *states) {
       const std::optional<double> value = duatic::controllers::compat::try_get_value(*interface_iter);
       if (!value) {
@@ -396,18 +410,36 @@ bool ForceTorqueBroadcaster::read_states()
 
 void ForceTorqueBroadcaster::update_model()
 {
-  pinocchio::computeJointJacobians(robot_model_, robot_data_, q_);  // includes the forward kinematics
-  pinocchio::updateFramePlacements(robot_model_, robot_data_);
+  // one joint pass: placements, Jacobians, M (upper triangle) and C(q_, v_) v_ + g(q_), among others
+  // the unused terms it also computes cost less than a second pass, e.g. crba and nonLinearEffects
+  pinocchio::computeAllTerms(robot_model_, robot_data_, q_, v_);
+  pinocchio::updateFramePlacement(robot_model_, robot_data_, reference_frame_idx_);
+  for (const Sensor& sensor : sensors_) {
+    pinocchio::updateFramePlacement(robot_model_, robot_data_, sensor.sensor_frame_idx);
+  }
   // pinocchio writes only the columns of the supporting joints, the others stay zero from on_configure()
   pinocchio::getFrameJacobian(robot_model_, robot_data_, reference_frame_idx_, pinocchio::LOCAL_WORLD_ALIGNED,
                               reference_jacobian_);
 }
 
-void ForceTorqueBroadcaster::compensate_dynamics()
+void ForceTorqueBroadcaster::estimate_external_torques(const rclcpp::Duration& period)
 {
-  // sign flip from the measured actuator torques to the torques applied from outside
-  // TODO(pvonwirth) compensate Coriolis (rnea with zero acceleration), then inertia with a measured acceleration
-  tau_ = pinocchio::computeGeneralizedGravity(robot_model_, robot_data_, q_) - tau_;
+  const double dt = period.seconds();
+  if (dt <= 0.0) {
+    return;  // no new samples, hold the estimate
+  }
+  // the mean external torque over dt, low-passed exactly: the inertial torques by the mean M of both ends, the torque
+  // balance C v + g - measured, sign flipped from the actuators to outside, by the trapezoidal rule
+  velocity_change_ = v_ - previous_v_;
+  previous_mass_matrix_.triangularView<Eigen::Upper>() += robot_data_.M;
+  inertial_tau_.noalias() = previous_mass_matrix_.selfadjointView<Eigen::Upper>() * velocity_change_;
+  const double gain = -std::expm1(-external_tau_cutoff_ * dt);
+  external_tau_ +=
+      gain * ((0.5 / dt) * inertial_tau_ + 0.5 * (robot_data_.nle - tau_ + previous_torque_balance_) - external_tau_);
+
+  previous_v_ = v_;
+  previous_mass_matrix_.triangularView<Eigen::Upper>() = robot_data_.M;
+  previous_torque_balance_ = robot_data_.nle - tau_;
 }
 
 void ForceTorqueBroadcaster::compute_relative_jacobian(const std::size_t sensor_index)
@@ -446,7 +478,7 @@ void ForceTorqueBroadcaster::assemble_wrench_problem()
   }
 
   for (std::size_t c = 0; c < active_joints_.size(); c++) {
-    active_tau_[static_cast<Eigen::Index>(c)] = tau_[active_joints_[c]];
+    active_tau_[static_cast<Eigen::Index>(c)] = external_tau_[active_joints_[c]];
   }
 }
 
@@ -528,9 +560,9 @@ void ForceTorqueBroadcaster::publish_wrenches(const rclcpp::Time& stamp)
 
 void ForceTorqueBroadcaster::publish_external_torques(const rclcpp::Time& stamp)
 {
-  assert((external_torques_msg_.torques.size() == static_cast<std::size_t>(tau_.size())) &&  //
+  assert((external_torques_msg_.torques.size() == static_cast<std::size_t>(external_tau_.size())) &&  //
          "sized in on_configure()");
-  Eigen::Map<Eigen::VectorXd>(external_torques_msg_.torques.data(), tau_.size()) = tau_;
+  Eigen::Map<Eigen::VectorXd>(external_torques_msg_.torques.data(), external_tau_.size()) = external_tau_;
   external_torques_msg_.header.stamp = stamp;
   duatic::controllers::compat::publish_rt(external_torques_pub_realtime_, external_torques_msg_);
 }

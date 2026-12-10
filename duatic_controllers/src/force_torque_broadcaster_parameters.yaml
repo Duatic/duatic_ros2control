@@ -57,6 +57,13 @@ force_torque_broadcaster:
     validation:
       gt<>: [0.0]
 
+  external_torque_bandwidth:
+    type: double
+    default_value: 20.0
+    description: "Bandwidth [Hz] of the external joint torque estimation, a first-order low-pass."
+    validation:
+      gt<>: [0.0]
+
   enable_introspection:
     type: bool
     default_value: false

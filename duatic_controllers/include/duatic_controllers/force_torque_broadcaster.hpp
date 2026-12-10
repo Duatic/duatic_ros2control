@@ -54,7 +54,8 @@ namespace duatic::controllers
  *
  * Wrenches and joint torques are those applied to the robot from outside, not the actuator reactions.
  *
- * Compensates gravity with the full robot model; only joints between reference and sensor frames carry wrenches.
+ * Compensates the rigid-body dynamics, low-passed, without joint accelerations; only joints between reference and
+ * sensor frames carry wrenches.
  */
 class ForceTorqueBroadcaster : public controller_interface::ControllerInterface
 {
@@ -70,7 +71,7 @@ public:
 
   /**
    * @copydoc controller_interface::ControllerInterfaceBase::state_interface_configuration
-   * @note Position, then effort interfaces of all model joints, each in model order.
+   * @note Position, then velocity, then effort interfaces of all model joints, each in model order.
    */
   controller_interface::InterfaceConfiguration state_interface_configuration() const override;
 
@@ -93,7 +94,10 @@ public:
   /// @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_cleanup
   controller_interface::CallbackReturn on_cleanup(const rclcpp_lifecycle::State& previous_state) override;
 
-  /// @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_activate
+  /**
+   * @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_activate
+   * @note Fails if a state interface has no value.
+   */
   controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State& previous_state) override;
 
 private:
@@ -162,19 +166,28 @@ private:
   realtime_tools::RealtimePublisher<MeasuredTorques>::UniquePtr external_torques_pub_realtime_;
   MeasuredTorques external_torques_msg_;
 
+  // external torque estimation
+  double external_tau_cutoff_ = 0.0;      // [rad/s] cutoff of the first-order low-pass, from external_torque_bandwidth
+  Eigen::VectorXd previous_v_;            // v_ of the previous update
+  Eigen::MatrixXd previous_mass_matrix_;  // upper triangle of M of the previous update
+  Eigen::VectorXd previous_torque_balance_;  // C v + g - tau_ of the previous update, sign flipped to outside
+  Eigen::VectorXd velocity_change_;          // v_ - previous_v_, workspace
+  Eigen::VectorXd inertial_tau_;             // inertial torques over the velocity change, times 2, workspace
+  Eigen::VectorXd external_tau_;             // torques applied from outside, all joints
+
   // topic publication timing
-  rclcpp::Duration topics_pub_period_{ 0, 0 };  // zero if disabled
-  rclcpp::Time topics_pub_next_time_{ 0, 0, RCL_ROS_TIME };
-  bool topics_pub_start_pending_ = false;  // the next update publishes and starts the timing
+  rclcpp::Duration topics_pub_period_{ 0, 0 };               // zero if disabled
+  rclcpp::Time topics_pub_next_time_{ 0, 0, RCL_ROS_TIME };  // the activation time first
 
   Eigen::VectorXd q_;    // measured joint positions
-  Eigen::VectorXd tau_;  // measured joint torques, after compensate_dynamics() the torques applied from outside
+  Eigen::VectorXd v_;    // measured joint velocities
+  Eigen::VectorXd tau_;  // measured joint torques
 
   // wrench estimation workspace, sized in on_configure()
   pinocchio::Data::Matrix6x reference_jacobian_;  // reference_frame, world axes, set by update_model()
   pinocchio::Data::Matrix6x sensor_jacobian_;     // one sensor at a time, world axes
   Eigen::MatrixXd jacobians_;   // relative Jacobians of the active joints, 6 rows per sensor, reference_frame axes
-  Eigen::VectorXd active_tau_;  // tau_ of the active joints
+  Eigen::VectorXd active_tau_;  // external_tau_ of the active joints
   Eigen::VectorXd torque_residuals_;  // active joint torques the wrenches do not explain
   double residual_norm_ = 0.0;        // norm of torque_residuals_, an indication of the estimation quality
   Eigen::MatrixXd solver_matrix_;     // Gram matrix of the smaller dimension, lower triangle
@@ -183,19 +196,23 @@ private:
   Eigen::VectorXd joint_space_solution_;  // v of the underdetermined problem, w = J v; empty if overdetermined
   Eigen::VectorXd wrenches_;              // per sensor: force, then torque about the sensor point, reference_frame axes
 
-  /// @brief Registers q_ and tau_ per joint and residual_norm_ for ros2_control introspection, if enabled in params_.
+  /**
+   * @brief Registers q_ and external_tau_ per joint and residual_norm_ for ros2_control introspection.
+   * @note Only if enabled in params_.
+   */
   void register_introspection();
 
-  /// @brief Unregisters q_, tau_ and residual_norm_ from ros2_control introspection, if enabled in params_.
+  /// @brief Unregisters q_, external_tau_ and residual_norm_ from ros2_control introspection, if enabled in params_.
   void unregister_introspection();
 
   /**
-   * @brief Reads the joint positions into q_ and the joint torques into tau_.
-   * @return False if a state interface has no value, leaving q_ and tau_ partly read.
+   * @brief Reads the joint positions into q_, the joint velocities into v_ and the joint torques into tau_.
+   * @return False if a state interface has no value, leaving q_, v_ and tau_ partly read.
    */
   bool read_states();
 
-  /// @brief Updates the joint and frame placements, the joint Jacobians and reference_jacobian_ from q_.
+  /// @brief Runs the joint pass of the dynamics for q_ and v_, then the placements of the reference and sensor frames
+  /// and reference_jacobian_.
   void update_model();
 
   /**
@@ -205,12 +222,16 @@ private:
    */
   void compute_relative_jacobian(std::size_t sensor_index);
 
-  /// @brief Turns the measured tau_ into the torques applied from outside, gravity at q_ minus measured.
-  void compensate_dynamics();
+  /**
+   * @brief Updates external_tau_ from the dynamics over the update period, low-passed at external_tau_cutoff_.
+   * @param period Time since the previous samples; zero holds the estimate.
+   * @pre update_model() ran for q_ and v_; the previous samples are those of on_activate() or the previous update.
+   */
+  void estimate_external_torques(const rclcpp::Duration& period);
 
   /**
    * @brief Assembles the relative Jacobians, torque rows scaled to force units, and the active joint torques.
-   * @pre update_model() and compensate_dynamics() ran for q_.
+   * @pre update_model() and estimate_external_torques() ran for q_.
    */
   void assemble_wrench_problem();
 
@@ -229,14 +250,14 @@ private:
 
   /**
    * @brief Estimates wrenches_ fitting the active joint torques, each direction weighted by its accuracy.
-   * @pre 6 * sensors <= active joints, and update_model() and compensate_dynamics() ran for q_.
+   * @pre 6 * sensors <= active joints, and update_model() and estimate_external_torques() ran for q_.
    * @note Directions sensed through lever arms below min_lever_arm fade out smoothly; unobservable ones are zero.
    */
   void estimate_overdetermined_wrenches();
 
   /**
    * @brief Estimates wrenches_ fitting the active joint torques, each direction weighted by its accuracy.
-   * @pre 6 * sensors > active joints, and update_model() and compensate_dynamics() ran for q_.
+   * @pre 6 * sensors > active joints, and update_model() and estimate_external_torques() ran for q_.
    * @note Directions sensed through lever arms below min_lever_arm fade out smoothly; unobservable ones are zero.
    */
   void estimate_underdetermined_wrenches();
@@ -248,7 +269,7 @@ private:
   void publish_wrenches(const rclcpp::Time& stamp);
 
   /**
-   * @brief Publishes tau_ as the external torques.
+   * @brief Publishes external_tau_.
    * @param stamp Header stamp of the published message.
    */
   void publish_external_torques(const rclcpp::Time& stamp);

@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -36,6 +37,8 @@
 #include <vector>
 
 #include <Eigen/Core>  // NOLINT(build/include_order)
+#include <pinocchio/algorithm/rnea.hpp>
+#include <pinocchio/parsers/urdf.hpp>
 #include <duatic_controller_msgs/msg/measured_torques.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
@@ -54,6 +57,8 @@ constexpr char kControllerName[] = "ftb";
 constexpr char kWrenchType[] = "geometry_msgs/msg/WrenchStamped";
 constexpr char kPointType[] = "geometry_msgs/msg/PointStamped";
 constexpr char kTorquesType[] = "duatic_controller_msgs/msg/MeasuredTorques";
+// [Hz] lets the external torques follow a state change within an update, unless a test sets its own bandwidth
+constexpr double kPassThroughBandwidth = 1e9;
 
 // A torso carrying two single joint arms
 constexpr char kUrdf[] = R"(<?xml version="1.0"?>
@@ -146,11 +151,19 @@ protected:
 
   /**
    * @brief Initializes the broadcaster with the given parameters.
-   * @param parameters Node parameter overrides applied at init.
+   * @param parameters Node parameter overrides applied at init, external_torque_bandwidth kPassThroughBandwidth if
+   * unset.
    * @param urdf Robot description.
    */
-  void init(const std::vector<rclcpp::Parameter>& parameters, const std::string& urdf = kUrdf)
+  void init(std::vector<rclcpp::Parameter> parameters, const std::string& urdf = kUrdf)
   {
+    const bool bandwidth_set =
+        std::any_of(parameters.begin(), parameters.end(), [](const rclcpp::Parameter& parameter) {
+          return parameter.get_name() == "external_torque_bandwidth";
+        });
+    if (!bandwidth_set) {
+      parameters.emplace_back("external_torque_bandwidth", kPassThroughBandwidth);
+    }
     controller_interface::ControllerInterfaceParams params;
     params.controller_name = kControllerName;
     params.robot_description = urdf;
@@ -301,6 +314,7 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsAndEffortsOfAllModelJ
   EXPECT_EQ(config.type, controller_interface::interface_configuration_type::INDIVIDUAL);
   EXPECT_EQ(config.names,
             (std::vector<std::string>{ "torso_joint/position", "left_joint/position", "right_joint/position",
+                                       "torso_joint/velocity", "left_joint/velocity", "right_joint/velocity",
                                        "torso_joint/effort", "left_joint/effort", "right_joint/effort" }));
 }
 
@@ -386,13 +400,16 @@ protected:
   }
 
   /**
-   * @brief Runs updates until a message stamped by one of them arrives on the topic.
+   * @brief Runs updates until a message stamped by one of them, after the first, arrives on the topic.
    * @tparam Msg Message type with a header.
    * @return The first such message, or nothing if none arrived within 5 s.
+   * @note The first update lets a state change pass the trapezoidal integration of the external torques.
    */
   template <typename Msg>
   std::optional<Msg> receive(const std::string& topic)
   {
+    EXPECT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(0.01)),
+              controller_interface::return_type::OK);
     const rclcpp::Node::SharedPtr listener = std::make_shared<rclcpp::Node>("listener");
     const rclcpp::Time since = controller_.get_node()->now();
     std::optional<Msg> received;
@@ -814,4 +831,123 @@ TEST_F(ForceTorqueBroadcasterPublishTest, MinimizesTheJointTorqueErrorWhenOverde
   const std::optional<double> unexplained = introspected("wrench_residual_norm");
   ASSERT_TRUE(unexplained);
   EXPECT_NEAR(*unexplained, std::sqrt(2.0), 1e-6);
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, FollowsExternalTorquesAsFirstOrderLowPass)
+{
+  constexpr double kBandwidth = 20.0;
+  std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+  parameters.emplace_back("external_torque_bandwidth", kBandwidth);
+  activate_with_introspection(parameters);
+  rclcpp::Time time(1, 0, RCL_ROS_TIME);
+  const auto external_torque_after = [this, &time](const double period) {
+    time += rclcpp::Duration::from_seconds(period);
+    EXPECT_EQ(controller_.update(time, rclcpp::Duration::from_seconds(period)), controller_interface::return_type::OK);
+    const std::optional<double> torque = introspected("external_tau_left_joint");
+    EXPECT_TRUE(torque);
+    return torque.value_or(0.0);
+  };
+
+  // the start at standstill, where gravity loads no joint
+  EXPECT_NEAR(external_torque_after(0.0), 0.0, 1e-12);
+  // a step of 1 Nm from outside enters halfway in the period it occurs, by the trapezoidal rule
+  set_state("left_joint", "effort", -1.0);
+  double error = 1.0 - external_torque_after(1e-3);
+  // from then on the error decays as a first-order low-pass, also for irregular periods
+  for (const double period : { 1e-3, 2.5e-3, 0.5e-3, 1e-2 }) {
+    const double next_error = 1.0 - external_torque_after(period);
+    EXPECT_NEAR(next_error, error * std::exp(-2.0 * std::numbers::pi * kBandwidth * period), 1e-12) << period;
+    error = next_error;
+  }
+  // a repeated time holds the estimate
+  EXPECT_EQ(1.0 - external_torque_after(0.0), error);
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, StartsFromTheStatesAtActivation)
+{
+  std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+  parameters.emplace_back("external_torque_bandwidth", 20.0);
+  activate_with_introspection(parameters);
+  // a load of 1 Nm from outside, already present at activation
+  set_state("left_joint", "effort", -1.0);
+  ASSERT_EQ(controller_.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  // deactivation disabled introspection; enable it as activate_with_introspection() does
+  pal_statistics::getRegistry(hardware_interface::DEFAULT_REGISTRY_KEY)->createMsg();
+  controller_.enable_introspection(true);
+
+  // without low-pass delay, also when the first update brings no new samples
+  ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration(0, 0)),
+            controller_interface::return_type::OK);
+  EXPECT_EQ(introspected("external_tau_left_joint"), std::optional<double>(1.0));
+  ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1e-3)),
+            controller_interface::return_type::OK);
+  EXPECT_EQ(introspected("external_tau_left_joint"), std::optional<double>(1.0));
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, CompensatesInertialAndCoriolisTorques)
+{
+  constexpr double kBandwidth = 20.0;
+  std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+  parameters.emplace_back("external_torque_bandwidth", kBandwidth);
+  parameters.emplace_back("topic_pub_frequency", 0.0);
+  activate_with_introspection(parameters);
+  pinocchio::Model model;
+  pinocchio::urdf::buildModelFromXML(kUrdf, model);
+  pinocchio::Data data(model);
+
+  // all joints swinging for 1 s, against constant torques from outside
+  const Eigen::Vector3d amplitude(1.0, 1.5, -1.2);
+  const Eigen::Vector3d frequency(6.0, 8.0, 7.0);  // [rad/s]
+  const Eigen::Vector3d external(0.3, -0.2, 0.1);
+  double max_dynamic_torque = 0.0;
+  // sets the joint states of the trajectory at time t
+  const auto set_states_at = [&](const double t) {
+    const Eigen::Vector3d q = amplitude.cwiseProduct((frequency * t).array().sin().matrix());
+    const Eigen::Vector3d v = amplitude.cwiseProduct(frequency).cwiseProduct((frequency * t).array().cos().matrix());
+    const Eigen::Vector3d a = -frequency.cwiseProduct(frequency).cwiseProduct(q);
+    const Eigen::Vector3d gravity = pinocchio::computeGeneralizedGravity(model, data, q);
+    const Eigen::Vector3d actuator = pinocchio::rnea(model, data, q, v, a) - external;
+    max_dynamic_torque = std::max(max_dynamic_torque, (actuator + external - gravity).cwiseAbs().maxCoeff());
+    for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(model.njoints); j++) {
+      const Eigen::Index idx = static_cast<Eigen::Index>(j) - 1;
+      set_state(model.names[j], "position", q[idx]);
+      set_state(model.names[j], "velocity", v[idx]);
+      set_state(model.names[j], "effort", actuator[idx]);
+    }
+  };
+  // returns the largest error of the estimated external torques once the start has decayed by exp(-2 pi 20 Hz 0.5 s)
+  const auto max_error_at = [&](const double period) {
+    // activation starts the estimation at the first samples
+    set_states_at(0.0);
+    EXPECT_EQ(controller_.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    EXPECT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+    // deactivation disabled introspection; enable it as activate_with_introspection() does
+    pal_statistics::getRegistry(hardware_interface::DEFAULT_REGISTRY_KEY)->createMsg();
+    controller_.enable_introspection(true);
+    const int steps = static_cast<int>(std::lround(1.0 / period));
+    double max_error = 0.0;
+    for (int k = 1; k <= steps; k++) {
+      set_states_at(k * period);
+      EXPECT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(period)),
+                controller_interface::return_type::OK);
+      if (2 * k < steps) {
+        continue;
+      }
+      for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(model.njoints); j++) {
+        const std::optional<double> torque = introspected("external_tau_" + model.names[j]);
+        EXPECT_TRUE(torque);
+        max_error = std::max(max_error, std::abs(torque.value_or(0.0) - external[static_cast<Eigen::Index>(j) - 1]));
+      }
+    }
+    return max_error;
+  };
+
+  const double error_1khz = max_error_at(1e-3);
+  const double error_2khz = max_error_at(0.5e-3);
+  // a gravity-only compensation would read the dynamic torques as external
+  EXPECT_GT(max_dynamic_torque, 1.0);
+  EXPECT_LT(error_1khz, 1e-4 * max_dynamic_torque);
+  // only the trapezoidal integration error remains, quartered by halving the period
+  EXPECT_NEAR(error_1khz / error_2khz, 4.0, 0.2) << error_1khz << " Nm at 1 kHz, " << error_2khz << " Nm at 2 kHz";
 }

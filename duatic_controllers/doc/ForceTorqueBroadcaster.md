@@ -9,7 +9,7 @@ One instance estimates any number of sensors at once, all reacting against a com
 You may activate this controller on startup
 2. Activate the controller -> You shall now see a `/<controller_name>/<sensor_name>/wrench` topic per sensor
 
-The controller reads the `position` and `effort` state interfaces of all robot joints and commands nothing.
+The controller reads the `position`, `velocity` and `effort` state interfaces of all robot joints and commands nothing.
 It can run in parallel to all other controllers.
 
 ### Configuration examples
@@ -66,7 +66,7 @@ Activate the controller and subscribe to the following topics:
 | ----- | ---- | ------- |
 | `/<prefix>/<sensor_name>/wrench` | `geometry_msgs/WrenchStamped` | Wrench applied from outside, torque about the sensor point, in `reference_frame` axes |
 | `/<prefix>/<sensor_name>/position` | `geometry_msgs/PointStamped` | Sensor point in `reference_frame` |
-| `/<prefix>/external_torques` | `duatic_controller_msgs/MeasuredTorques` | Joint torques applied from outside: gravity minus measured |
+| `/<prefix>/external_torques` | `duatic_controller_msgs/MeasuredTorques` | Joint torques applied from outside, of all joints |
 
 `<prefix>` is `topic_prefix`, or the controller name if empty.
 
@@ -88,6 +88,7 @@ Activate the controller and subscribe to the following topics:
 | `sensors.<name>.sensor_frame` | Frame the sensor is attached to | - | May not be empty |
 | `sensors.<name>.sensor_position` | Sensor point in `sensor_frame` [m] | `[0, 0, 0]` | 3 values |
 | `min_lever_arm` | Lever arm below which wrench directions fade out, about the joint torque noise per expected force [m] | 0.001 | > 0 |
+| `external_torque_bandwidth` | Bandwidth of the external joint torque estimation, a first-order low-pass [Hz] | 20.0 | > 0 |
 | `topic_prefix` | Prefix of all topics | controller name | - |
 | `sensor_wrench_suffix` | Suffix of the wrench topics | `wrench` | - |
 | `sensor_position_suffix` | Suffix of the sensor position topics | `position` | - |
@@ -103,10 +104,11 @@ Activate the controller and subscribe to the following topics:
   Wrench directions the joints cannot sense read zero.
 * Directions sensed through lever arms below `min_lever_arm` fade out smoothly; a prismatic joint counts as 1 m.
   Set it to the joint torque noise per expected force, e.g. 0.1 Nm / 100 N = 1 mm.
-* Only gravity is compensated: fast motions show up as wrench.
+* Gravity, Coriolis and inertial torques are compensated without joint accelerations, from the velocity changes.
+  The external torques follow at `external_torque_bandwidth`; friction is not compensated.
 * With `enable_introspection`, `wrench_residual_norm` indicates the quality of the estimate.
   It is the norm of the joint torques the estimated wrenches do not explain.
-* The quality of the estimate depends on the accuracy of the torque readings and especially of the URDF (masses, centres of mass).
+* The quality of the estimate depends on the accuracy of the torque readings and especially of the URDF (masses, centres of mass, inertias).
 * All joints must be 1-DoF joints with a single position, e.g. no continuous joints.
 
 ## References
