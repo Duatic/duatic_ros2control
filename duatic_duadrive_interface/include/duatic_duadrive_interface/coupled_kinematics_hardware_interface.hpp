@@ -378,7 +378,7 @@ public:
     declare_torque_coupling(system_info.hardware_info);
 
     // Plugins and their available HWI data
-    plugin_drive_modes_.assign(drives_.size(), rsl_drive_sdk::mode::ModeEnum::Freeze);
+    plugin_drive_modes_.assign(drives_.size(), duadrive_sdk::v1::ControlMode::Freeze);
     plugin_brake_released_.assign(drives_.size(), 0);
     plugin_data_.add("serial_state", std::as_const(state_serial_kinematics_));
     plugin_data_.add("serial_command", commands_serial_kinematics_);
@@ -712,7 +712,7 @@ protected:
   // Plugins, and what they can bind to
   hardware_interface_plugins::DataRegistry plugin_data_;
   hardware_interface_plugins::HardwareInterfacePluginManager plugins_;
-  std::vector<rsl_drive_sdk::mode::ModeEnum> plugin_drive_modes_;
+  std::vector<duadrive_sdk::v1::ControlMode> plugin_drive_modes_;
   /// Whether each drive has no brake or its brake is proven released (1), or not (0)
   std::vector<int> plugin_brake_released_;
   bool plugin_freeze_{ false };
