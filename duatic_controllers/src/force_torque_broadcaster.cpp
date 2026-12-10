@@ -26,8 +26,8 @@
 #include <cassert>
 #include <cmath>
 #include <algorithm>
+#include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
@@ -45,59 +45,36 @@ namespace duatic::controllers
 namespace
 {
 // squared lower level of the torque scaling lengths per lambda_regularization;
-// bounds the damping of torque pivots to a relative (1 / 100)^2 for any lambda
-constexpr double kTorquePivotPerLambda = 100.0;
+// bounds the damping of torque directions to a relative (1 / 100)^2 for any lambda
+constexpr double kTorqueFloorPerLambda = 100.0;
 
 /**
- * @brief Solves A x = b by LDL^T with diagonal pivoting, raising weak pivots smoothly to at least lambda.
- * @param A Symmetric matrix, only its lower triangle is read; overwritten by the factors.
- * @param lambda Minimum pivot, in the units of A.
+ * @brief Solves A x = b by the pseudo-inverse of A, raising weak eigenvalues smoothly to at least lambda.
+ * @param A Symmetric matrix, only its lower triangle is read.
+ * @param lambda Minimum eigenvalue, in the units of A.
  * @param x Right-hand side b on entry, solution on return.
- * @param transpositions Workspace, the pivoting on return.
- * @pre A is square, and x and transpositions have its size.
+ * @param solver Eigensolver preallocated for the size of A.
+ * @param workspace Workspace.
+ * @pre A is square, and x and workspace have its size.
  */
-void solve_modified_ldlt(Eigen::MatrixXd& A, const double lambda, Eigen::VectorXd& x,
-                         Eigen::Transpositions<Eigen::Dynamic, Eigen::Dynamic, Eigen::Index>& transpositions)
+void solve_damped_pseudo_inverse(const Eigen::MatrixXd& A, const double lambda, Eigen::VectorXd& x,
+                                 Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd>& solver, Eigen::VectorXd& workspace)
 {
-  const Eigen::Index size = x.size();
-  assert((A.rows() == size) && (A.cols() == size) && "A must be square and match x");
-  assert((transpositions.size() == size) && "transpositions size");
+  assert((A.rows() == x.size()) && (A.cols() == x.size()) && "A must be square and match x");
+  assert((workspace.size() == x.size()) && "workspace size");
 
-  for (Eigen::Index k = 0; k < size; k++) {
-    const Eigen::Index remaining = size - k - 1;
+  solver.compute(A);
+  assert((solver.info() == Eigen::Success) && "eigendecomposition did not converge");
+  const Eigen::MatrixXd& eigenvectors = solver.eigenvectors();
+  const Eigen::VectorXd& eigenvalues = solver.eigenvalues();
 
-    // pivot on the largest remaining diagonal, swapping its row and column into k within the lower triangle
-    Eigen::Index pivot = 0;
-    A.diagonal().tail(size - k).maxCoeff(&pivot);
-    pivot += k;
-    transpositions.indices()[k] = pivot;
-    if (pivot != k) {
-      A.row(k).head(k).swap(A.row(pivot).head(k));
-      A.col(k).tail(size - pivot - 1).swap(A.col(pivot).tail(size - pivot - 1));
-      std::swap(A(k, k), A(pivot, pivot));
-      for (Eigen::Index i = k + 1; i < pivot; i++) {
-        std::swap(A(i, k), A(pivot, i));
-      }
-    }
-
-    // d + lambda^2 / (d + lambda) is lambda at d = 0 and fades to d for d >> lambda
-    const double d_raw = std::max(A(k, k), 0.0);
-    const double d = d_raw + lambda * lambda / (d_raw + lambda);
-    A(k, k) = d;
-
-    // Schur complement of the remaining block, then the column of L
-    A.bottomRightCorner(remaining, remaining)
-        .selfadjointView<Eigen::Lower>()
-        .rankUpdate(A.col(k).tail(remaining), -1.0 / d);
-    A.col(k).tail(remaining) /= d;
+  // d + lambda^2 / (d + lambda) is lambda at d = 0 and fades to d for d >> lambda
+  workspace.noalias() = eigenvectors.transpose() * x;
+  for (Eigen::Index i = 0; i < x.size(); i++) {
+    const double d = std::max(eigenvalues[i], 0.0);
+    workspace[i] /= d + lambda * lambda / (d + lambda);
   }
-
-  // P A P^T = L D L^T
-  x = transpositions * x;
-  A.triangularView<Eigen::UnitLower>().solveInPlace(x);
-  x.array() /= A.diagonal().array();
-  A.triangularView<Eigen::UnitLower>().transpose().solveInPlace(x);
-  x = transpositions.transpose() * x;
+  x.noalias() = eigenvectors * workspace;
 }
 }  // namespace
 
@@ -264,13 +241,13 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     }
   }
 
-  // solve in the smaller dimension: least squares over the wrenches, or minimum norm over the joints
+  // the same estimate either way, solved in the smaller dimension: over the wrenches or over the joints
   const Eigen::Index wrench_size = 6 * static_cast<Eigen::Index>(sensors_.size());
   const Eigen::Index joint_size = static_cast<Eigen::Index>(active_joints_.size());
-  solve_method_ = (wrench_size <= joint_size) ? SolveMethod::kLeastSquares : SolveMethod::kMinimumNorm;
-  RCLCPP_INFO(get_node()->get_logger(), "Wrench solver: %s for %zu wrench components and %zu active joints",
-              (solve_method_ == SolveMethod::kLeastSquares) ? "least squares" : "minimum norm", 6 * sensors_.size(),
-              active_joints_.size());
+  wrench_problem_ = (wrench_size <= joint_size) ? WrenchProblem::kOverdetermined : WrenchProblem::kUnderdetermined;
+  RCLCPP_INFO(get_node()->get_logger(), "Wrench problem with %zu wrench components and %zu active joints: %s",
+              6 * sensors_.size(), active_joints_.size(),
+              kWrenchProblemDescriptions[static_cast<std::size_t>(wrench_problem_)]);
 
   // the model is complete: preallocate everything the update uses
   robot_data_ = pinocchio::Data(robot_model_);
@@ -289,10 +266,11 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
   const Eigen::Index solver_size = std::min(wrench_size, joint_size);
   solver_matrix_ = Eigen::MatrixXd::Zero(solver_size, solver_size);
   solver_vector_ = Eigen::VectorXd::Zero(solver_size);
-  solver_transpositions_.resize(solver_size);
+  solver_eigen_ = Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd>(solver_size);
+  solver_workspace_ = Eigen::VectorXd::Zero(solver_size);
   wrenches_ = Eigen::VectorXd::Zero(wrench_size);
   residual_norm_ = 0.0;
-  min_torque_scaling_length2_ = kTorquePivotPerLambda * params_->lambda_regularization;
+  min_torque_scaling_length2_ = kTorqueFloorPerLambda * params_->lambda_regularization;
 
   // the angular norm counts the revolute chain joints, so it is the same in every configuration, e.g. the neutral q_
   update_model();
@@ -366,15 +344,17 @@ ForceTorqueBroadcaster::on_activate([[maybe_unused]] const rclcpp_lifecycle::Sta
 controller_interface::return_type ForceTorqueBroadcaster::update(const rclcpp::Time& time,
                                                                  [[maybe_unused]] const rclcpp::Duration& period)
 {
-  read_states();
+  if (!read_states()) {
+    return controller_interface::return_type::ERROR;
+  }
   update_model();
   compensate_dynamics();
-  switch (solve_method_) {
-    case SolveMethod::kLeastSquares:
-      estimate_wrenches_least_squares();
+  switch (wrench_problem_) {
+    case WrenchProblem::kOverdetermined:
+      estimate_overdetermined_wrenches();
       break;
-    case SolveMethod::kMinimumNorm:
-      estimate_wrenches_minimum_norm();
+    case WrenchProblem::kUnderdetermined:
+      estimate_underdetermined_wrenches();
       break;
   }
 
@@ -419,19 +399,23 @@ void ForceTorqueBroadcaster::unregister_introspection()
   UNREGISTER_ROS2_CONTROL_INTROSPECTION("wrench_residual_norm");
 }
 
-void ForceTorqueBroadcaster::read_states()
+bool ForceTorqueBroadcaster::read_states()
 {
   // same order as in state_interface_configuration()
   auto interface_iter = state_interfaces_.begin();
-  for (double& position : q_) {
-    position = duatic::controllers::compat::require_value(*interface_iter);
-    interface_iter++;
-  }
-  for (double& torque : tau_) {
-    torque = duatic::controllers::compat::require_value(*interface_iter);
-    interface_iter++;
+  for (Eigen::VectorXd* states : { &q_, &tau_ }) {
+    for (double& state : *states) {
+      const std::optional<double> value = duatic::controllers::compat::try_get_value(*interface_iter);
+      if (!value) {
+        RCLCPP_ERROR(get_node()->get_logger(), "State interface '%s' has no value", interface_iter->get_name().c_str());
+        return false;
+      }
+      state = *value;
+      interface_iter++;
+    }
   }
   assert((interface_iter == state_interfaces_.end()) && "not all state interfaces were read");
+  return true;
 }
 
 void ForceTorqueBroadcaster::update_model()
@@ -490,27 +474,29 @@ void ForceTorqueBroadcaster::assemble_wrench_problem()
   }
 }
 
-void ForceTorqueBroadcaster::estimate_wrenches_least_squares()
+void ForceTorqueBroadcaster::estimate_overdetermined_wrenches()
 {
   assemble_wrench_problem();
-  // J J^T w = J tau
+  // J J^T w = J tau, over the wrenches
   solver_matrix_.triangularView<Eigen::Lower>().setZero();
   solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_);
   solver_vector_.noalias() = jacobians_ * active_tau_;
-  solve_modified_ldlt(solver_matrix_, params_->lambda_regularization, solver_vector_, solver_transpositions_);
+  solve_damped_pseudo_inverse(solver_matrix_, params_->lambda_regularization, solver_vector_, solver_eigen_,
+                              solver_workspace_);
   wrenches_ = solver_vector_;
   evaluate_residual();
   unscale_torques();
 }
 
-void ForceTorqueBroadcaster::estimate_wrenches_minimum_norm()
+void ForceTorqueBroadcaster::estimate_underdetermined_wrenches()
 {
   assemble_wrench_problem();
-  // J^T J v = tau, then w = J v lies in the range of J and has no unobservable component
+  // J^T J v = tau, then w = J v, over the joints
   solver_matrix_.triangularView<Eigen::Lower>().setZero();
   solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_.transpose());
   solver_vector_ = active_tau_;
-  solve_modified_ldlt(solver_matrix_, params_->lambda_regularization, solver_vector_, solver_transpositions_);
+  solve_damped_pseudo_inverse(solver_matrix_, params_->lambda_regularization, solver_vector_, solver_eigen_,
+                              solver_workspace_);
   wrenches_.noalias() = jacobians_ * solver_vector_;
   evaluate_residual();
   unscale_torques();

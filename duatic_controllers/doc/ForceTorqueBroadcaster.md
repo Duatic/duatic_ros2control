@@ -69,7 +69,6 @@ Activate the controller and subscribe to the following topics:
 | `/<prefix>/external_torques` | `duatic_controller_msgs/MeasuredTorques` | Joint torques applied from outside: gravity minus measured |
 
 `<prefix>` is `topic_prefix`, or the controller name if empty.
-With `topic_pub_frequency` 0, no topic is created at all.
 
 > [!IMPORTANT]
 > **What the wrench means:** force, then torque **about the sensor point**, both in **`reference_frame` axes**.
@@ -88,19 +87,19 @@ With `topic_pub_frequency` 0, no topic is created at all.
 | `sensor_names` | Names of the virtual sensors, used in the topic names | - | Unique, may not be empty |
 | `sensors.<name>.sensor_frame` | Frame the sensor is attached to | - | May not be empty |
 | `sensors.<name>.sensor_position` | Sensor point in `sensor_frame` [m] | `[0, 0, 0]` | 3 values |
-| `lambda_regularization` | Minimum pivot of the wrench solve [m²] | 0.0001 | > 0 |
+| `lambda_regularization` | Minimum eigenvalue of the wrench solve [m²] | 0.0001 | > 0 |
 | `topic_prefix` | Prefix of all topics | controller name | - |
 | `sensor_wrench_suffix` | Suffix of the wrench topics | `wrench` | - |
 | `sensor_position_suffix` | Suffix of the sensor position topics | `position` | - |
 | `external_torques_suffix` | Suffix of the external torques topic | `external_torques` | - |
-| `topic_pub_frequency` | Frequency of all topic publications [Hz], 0 disables them | 100.0 | [0, 1000] |
+| `topic_pub_frequency` | Frequency of all topic publications [Hz], 0 creates no topics | 100.0 | [0, 1000] |
 | `enable_introspection` | ros2_control introspection of the joint positions, external torques and wrench residual | false | - |
 
 ## Notes
 
 * Only the joints between `reference_frame` and a sensor contribute; joints shared by both cancel out.
-  The configure log lists the joints of each sensor and the chosen solve method.
-* With fewer joints than wrench components, the estimate is the smallest wrench explaining the joint torques.
+  The configure log lists the joints of each sensor and whether the joints over- or underdetermine the wrenches.
+* The estimate is the smallest wrench that best fits the joint torques (pseudo-inverse).
   Wrench directions the joints cannot sense read zero.
 * Near singularities, weakly sensed wrench directions are damped smoothly towards zero.
   A larger `lambda_regularization` damps more, a smaller one lets more noise through.

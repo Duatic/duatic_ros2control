@@ -27,6 +27,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <cmath>
 #include <numbers>  // NOLINT(build/include_order)
 #include <optional>
 #include <string>
@@ -38,9 +39,11 @@
 #include <duatic_controller_msgs/msg/measured_torques.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
+#include <hardware_interface/introspection.hpp>
 #include <hardware_interface/handle.hpp>
 #include <hardware_interface/loaned_state_interface.hpp>
 #include <lifecycle_msgs/msg/state.hpp>
+#include <pal_statistics/pal_statistics_macros.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <duatic_controllers/force_torque_broadcaster.hpp>
@@ -80,25 +83,31 @@ constexpr char kUrdf[] = R"(<?xml version="1.0"?>
 </robot>
 )";
 
-// Prismatic x, y, z and revolute x, y, z joints, all at the origin of the massless tool
-constexpr char kSixJointUrdf[] = R"(<?xml version="1.0"?>
-<robot name="six_joints">
-  <link name="base_link"/><link name="l1"/><link name="l2"/><link name="l3"/><link name="l4"/><link name="l5"/>
-  <link name="tool"/>
-  <joint name="px" type="prismatic"><parent link="base_link"/><child link="l1"/><axis xyz="1 0 0"/>
-    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
-  <joint name="py" type="prismatic"><parent link="l1"/><child link="l2"/><axis xyz="0 1 0"/>
-    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
-  <joint name="pz" type="prismatic"><parent link="l2"/><child link="l3"/><axis xyz="0 0 1"/>
-    <limit lower="-1" upper="1" effort="100" velocity="1"/></joint>
-  <joint name="rx" type="revolute"><parent link="l3"/><child link="l4"/><axis xyz="1 0 0"/>
-    <limit lower="-3" upper="3" effort="100" velocity="1"/></joint>
-  <joint name="ry" type="revolute"><parent link="l4"/><child link="l5"/><axis xyz="0 1 0"/>
-    <limit lower="-3" upper="3" effort="100" velocity="1"/></joint>
-  <joint name="rz" type="revolute"><parent link="l5"/><child link="tool"/><axis xyz="0 0 1"/>
-    <limit lower="-3" upper="3" effort="100" velocity="1"/></joint>
-</robot>
-)";
+/**
+ * @brief Returns a robot with one massless arm per prefix on base_link.
+ * @param prefixes Prefixes of the link and joint names of each arm.
+ * @return URDF with prismatic x, y, z and revolute x, y, z joints per arm, all at the origin of its tool.
+ */
+std::string six_joint_arms_urdf(const std::vector<std::string>& prefixes)
+{
+  std::string urdf = R"(<?xml version="1.0"?><robot name="six_joint_arms"><link name="base_link"/>)";
+  for (const std::string& prefix : prefixes) {
+    const std::vector<std::pair<std::string, std::string>> joints = {
+      { "px", R"(type="prismatic"><axis xyz="1 0 0"/>)" }, { "py", R"(type="prismatic"><axis xyz="0 1 0"/>)" },
+      { "pz", R"(type="prismatic"><axis xyz="0 0 1"/>)" }, { "rx", R"(type="revolute"><axis xyz="1 0 0"/>)" },
+      { "ry", R"(type="revolute"><axis xyz="0 1 0"/>)" },  { "rz", R"(type="revolute"><axis xyz="0 0 1"/>)" },
+    };
+    std::string parent = "base_link";
+    for (std::size_t i = 0; i < joints.size(); i++) {
+      const std::string child = prefix + ((i + 1 < joints.size()) ? "l" + std::to_string(i + 1) : "tool");
+      urdf += R"(<link name=")" + child + R"("/><joint name=")" + prefix + joints[i].first + R"(" )" +
+              joints[i].second + R"(<parent link=")" + parent + R"("/><child link=")" + child +
+              R"("/><limit lower="-1" upper="1" effort="100" velocity="1"/></joint>)";
+      parent = child;
+    }
+  }
+  return urdf + "</robot>";
+}
 
 const std::vector<rclcpp::Parameter> kTwoSensors = {
   { "sensor_names", std::vector<std::string>{ "left", "right" } },
@@ -288,13 +297,34 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, FailsWithoutJointBetweenReferenceAnd
   EXPECT_NE(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 }
 
+TEST_F(ForceTorqueBroadcasterConfigureTest, FailsForUnknownReferenceFrame)
+{
+  init(sensor_parameters("unknown_frame", { "left_flange" }));
+  EXPECT_NE(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+}
+
+TEST_F(ForceTorqueBroadcasterConfigureTest, FailsForJointsWithMoreThanOnePosition)
+{
+  // a continuous joint has a position of two values in the model
+  init(sensor_parameters("base_link", { "wheel" }), R"(<?xml version="1.0"?>
+<robot name="wheel">
+  <link name="base_link"/><link name="wheel"/>
+  <joint name="wheel_joint" type="continuous"><parent link="base_link"/><child link="wheel"/><axis xyz="0 0 1"/></joint>
+</robot>
+)");
+  EXPECT_NE(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+}
+
 class ForceTorqueBroadcasterPublishTest : public ForceTorqueBroadcasterConfigureTest
 {
 protected:
-  /// @brief Returns the loaned interfaces before the storage backing them goes away.
+  /// @brief Returns the loaned interfaces before the storage backing them goes away, and drops any registry.
   void TearDown() override
   {
     controller_.release_interfaces();
+    // the global registry must not outlive the ROS context of this suite
+    CLEAR_ALL_ROS2_CONTROL_INTROSPECTION_REGISTRIES();
+    introspection_node_.reset();
   }
 
   /**
@@ -369,6 +399,42 @@ protected:
     return received;
   }
 
+  /**
+   * @brief Like activate(), with ros2_control introspection enabled and readable by introspected().
+   * @param parameters Node parameter overrides applied at init.
+   * @param urdf Robot description.
+   */
+  void activate_with_introspection(std::vector<rclcpp::Parameter> parameters, const std::string& urdf = kUrdf)
+  {
+    introspection_node_ = std::make_shared<rclcpp::Node>("introspection");
+    INITIALIZE_ROS2_CONTROL_INTROSPECTION_REGISTRY(introspection_node_, hardware_interface::DEFAULT_INTROSPECTION_TOPIC,
+                                                   hardware_interface::DEFAULT_REGISTRY_KEY);
+    parameters.emplace_back("enable_introspection", true);
+    activate(parameters, urdf);
+    // the registry accepts enabling the variables registered at configure only after sizing for them in a message
+    pal_statistics::getRegistry(hardware_interface::DEFAULT_REGISTRY_KEY)->createMsg();
+    controller_.enable_introspection(true);
+  }
+
+  /**
+   * @brief Returns the current value of an introspected variable of the broadcaster.
+   * @param name Variable name without the controller prefix.
+   * @return The value, or nothing if the variable is not registered.
+   * @pre The broadcaster was activated by activate_with_introspection().
+   */
+  std::optional<double> introspected(const std::string& name)
+  {
+    const pal_statistics_msgs::msg::Statistics stats =
+        pal_statistics::getRegistry(hardware_interface::DEFAULT_REGISTRY_KEY)->createMsg();
+    for (const pal_statistics_msgs::msg::Statistic& stat : stats.statistics) {
+      if (stat.name == std::string(kControllerName) + "." + name) {
+        return stat.value;
+      }
+    }
+    return std::nullopt;
+  }
+
+  rclcpp::Node::SharedPtr introspection_node_;  // owner of the introspection registry
   // the interfaces must outlive the loans handed to the controller
   std::vector<hardware_interface::StateInterface::SharedPtr> state_storage_;
 };
@@ -471,7 +537,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, RunsWithIntrospectionAcrossReconfigura
   EXPECT_NEAR(msg->torques[1], -2.0, 1e-9);
 }
 
-TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesForceAboutTheSensorPointByLeastSquares)
+TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesOverdeterminedForceAboutTheSensorPoint)
 {
   activate(
       {
@@ -479,7 +545,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesForceAboutTheSensorPointByLea
           { "sensors.tool.sensor_frame", "tool" },
           { "sensors.tool.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
       },
-      kSixJointUrdf);
+      six_joint_arms_urdf({ "" }));
   // a force of 1 N along x at 0.1 m above the joints loads px and, through its lever, ry
   set_state("px", "effort", -1.0);
   set_state("ry", "effort", -0.1);
@@ -490,9 +556,9 @@ TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesForceAboutTheSensorPointByLea
   expect_wrench(*msg, "base_link", Eigen::Vector3d(1.0, 0.0, 0.0), Eigen::Vector3d::Zero());
 }
 
-TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesWrenchInReferenceFrameAxesByMinimumNorm)
+TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesUnderdeterminedWrenchInReferenceFrameAxes)
 {
-  // a negligible damping, as the flange lever arm keeps the torque pivots far above lambda
+  // a negligible damping, as the flange lever arm keeps the torque eigenvalues far above lambda
   activate({
       { "sensor_names", std::vector<std::string>{ "left" } },
       { "sensors.left.sensor_frame", "left_flange" },
@@ -510,7 +576,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesWrenchInReferenceFrameAxesByM
 
 TEST_F(ForceTorqueBroadcasterPublishTest, SplitsEvenlyBetweenEquivalentSensors)
 {
-  // a negligible damping, as the flange lever arm keeps the torque pivots far above lambda
+  // a negligible damping, as the flange lever arm keeps the torque eigenvalues far above lambda
   activate({
       { "sensor_names", std::vector<std::string>{ "a", "b" } },
       { "sensors.a.sensor_frame", "left_flange" },
@@ -526,7 +592,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, SplitsEvenlyBetweenEquivalentSensors)
   }
 }
 
-TEST_F(ForceTorqueBroadcasterPublishTest, DampsTorquePivotsAtTheFloor)
+TEST_F(ForceTorqueBroadcasterPublishTest, DampsTorquesAtTheFloor)
 {
   constexpr double kLambda = 1e-4;
   activate({
@@ -540,9 +606,9 @@ TEST_F(ForceTorqueBroadcasterPublishTest, DampsTorquePivotsAtTheFloor)
   const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/left/"
                                                                                                           "wrench");
   ASSERT_TRUE(msg);
-  // the only active joint passes through the sensor point, so its pivot sits at the floor 100 * lambda
-  constexpr double kPivot = 100.0 * kLambda;
-  constexpr double kDamping = kPivot / (kPivot + kLambda * kLambda / (kPivot + kLambda));
+  // the only active joint passes through the sensor point, so its eigenvalue sits at the floor 100 * lambda
+  constexpr double kEigenvalue = 100.0 * kLambda;
+  constexpr double kDamping = kEigenvalue / (kEigenvalue + kLambda * kLambda / (kEigenvalue + kLambda));
   expect_wrench(*msg, "torso", Eigen::Vector3d::Zero(), Eigen::Vector3d(0.0, 2.0 * kDamping, 0.0));
 }
 
@@ -564,4 +630,91 @@ TEST_F(ForceTorqueBroadcasterPublishTest, LoopSensorIgnoresSharedJoints)
   ASSERT_TRUE(msg);
   // both joint axes pass through the sensor point, so the torque sits at the floor bias of at most (1 / 100)^2
   expect_wrench(*msg, "left_flange", Eigen::Vector3d::Zero(), Eigen::Vector3d(0.0, 1.5, 0.0), 1.5 * 1e-4);
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesSeparateOverdeterminedSensors)
+{
+  activate(
+      {
+          { "sensor_names", std::vector<std::string>{ "left", "right" } },
+          { "sensors.left.sensor_frame", "left_tool" },
+          { "sensors.left.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
+          { "sensors.right.sensor_frame", "right_tool" },
+          { "sensors.right.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
+      },
+      six_joint_arms_urdf({ "left_", "right_" }));
+  // a force of 1 N along x on the left sensor only, through its lever also loading left_ry
+  set_state("left_px", "effort", -1.0);
+  set_state("left_ry", "effort", -0.1);
+
+  const std::optional<geometry_msgs::msg::WrenchStamped> left = receive<geometry_msgs::msg::WrenchStamped>("/ftb/left/"
+                                                                                                           "wrench");
+  const std::optional<geometry_msgs::msg::WrenchStamped> right = receive<geometry_msgs::msg::WrenchStamped>("/ftb/"
+                                                                                                            "right/"
+                                                                                                            "wrench");
+  ASSERT_TRUE(left);
+  ASSERT_TRUE(right);
+  expect_wrench(*left, "base_link", Eigen::Vector3d(1.0, 0.0, 0.0), Eigen::Vector3d::Zero());
+  expect_wrench(*right, "base_link", Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, MinimizesTheWrenchNormWhenUnderdetermined)
+{
+  activate_with_introspection({
+      { "reference_frame", "left_flange" },
+      { "sensor_names", std::vector<std::string>{ "right" } },
+      { "sensors.right.sensor_frame", "right_flange" },
+  });
+
+  // a torque between both flanges loads their joints oppositely
+  set_state("left_joint", "effort", 1.5);
+  set_state("right_joint", "effort", -1.5);
+  ASSERT_TRUE(receive<geometry_msgs::msg::WrenchStamped>("/ftb/right/wrench"));
+  const std::optional<double> explained = introspected("wrench_residual_norm");
+  ASSERT_TRUE(explained);
+  // only the damping at the floor, a relative (1 / 100)^2, remains unexplained
+  EXPECT_NEAR(*explained, 0.0, std::sqrt(2.0) * 1.5 * 1e-4);
+
+  // no wrench between the flanges loads both joints alike: the best fit is no wrench
+  set_state("right_joint", "effort", 1.5);
+  const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/right/"
+                                                                                                          "wrench");
+  ASSERT_TRUE(msg);
+  expect_wrench(*msg, "left_flange", Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+  const std::optional<double> unexplained = introspected("wrench_residual_norm");
+  ASSERT_TRUE(unexplained);
+  EXPECT_NEAR(*unexplained, std::sqrt(2.0) * 1.5, 1e-6);
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, MinimizesTheJointTorqueErrorWhenOverdetermined)
+{
+  // 12 joints between both tools for the 6 wrench components of one sensor
+  activate_with_introspection(
+      {
+          { "reference_frame", "left_tool" },
+          { "sensor_names", std::vector<std::string>{ "right" } },
+          { "sensors.right.sensor_frame", "right_tool" },
+          { "lambda_regularization", 1e-9 },
+      },
+      six_joint_arms_urdf({ "left_", "right_" }));
+
+  // a force of 1 N along x between the tools pushes both x joints apart
+  set_state("left_px", "effort", -1.0);
+  set_state("right_px", "effort", 1.0);
+  std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/right/"
+                                                                                                    "wrench");
+  ASSERT_TRUE(msg);
+  expect_wrench(*msg, "left_tool", Eigen::Vector3d(-1.0, 0.0, 0.0), Eigen::Vector3d::Zero());
+  const std::optional<double> explained = introspected("wrench_residual_norm");
+  ASSERT_TRUE(explained);
+  EXPECT_NEAR(*explained, 0.0, 1e-6);
+
+  // both x joints loaded alike: no wrench between the tools fits better
+  set_state("left_px", "effort", 1.0);
+  msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/right/wrench");
+  ASSERT_TRUE(msg);
+  expect_wrench(*msg, "left_tool", Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+  const std::optional<double> unexplained = introspected("wrench_residual_norm");
+  ASSERT_TRUE(unexplained);
+  EXPECT_NEAR(*unexplained, std::sqrt(2.0), 1e-6);
 }

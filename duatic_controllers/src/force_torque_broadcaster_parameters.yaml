@@ -14,7 +14,7 @@ force_torque_broadcaster:
   external_torques_suffix:
     type: string
     default_value: "external_torques"
-    description: "Suffix of the topic publishing the externally injected joint torques."
+    description: "Suffix of the topic publishing the joint torques applied from outside."
   topic_pub_frequency:
     type: double
     default_value: 100.0
@@ -31,7 +31,7 @@ force_torque_broadcaster:
   sensor_names:
     type: string_array
     default_value: []
-    description: "Names of the virtual sensors, used as topic names."
+    description: "Names of the virtual sensors, used in the topic names."
     validation:
       unique<>: []
       not_empty<>: []
@@ -53,11 +53,11 @@ force_torque_broadcaster:
   lambda_regularization:
     type: double
     default_value: 0.0001
-    description: "Minimum pivot [m^2] of the wrench solve, to which weak pivots are raised smoothly."
+    description: "Minimum eigenvalue [m^2] of the wrench solve, to which weak directions are raised smoothly."
     validation:
       gt<>: [0.0]
 
   enable_introspection:
     type: bool
     default_value: false
-    description: "If true, enables ros2control introspection of the joint positions, external torques and wrench residual."
+    description: "If true, enables ros2_control introspection of the joint positions, external torques and wrench residual."

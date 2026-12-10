@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -35,7 +36,8 @@
 // ROS2
 #include <realtime_tools/realtime_publisher.hpp>
 
-#include <Eigen/Core>  // NOLINT(build/include_order)
+#include <Eigen/Core>         // NOLINT(build/include_order)
+#include <Eigen/Eigenvalues>  // NOLINT(build/include_order)
 
 // Pinocchio
 #include <pinocchio/multibody/data.hpp>
@@ -51,7 +53,7 @@ namespace duatic::controllers
  *
  * Wrenches and joint torques are those applied to the robot from outside, not the actuator reactions.
  *
- * Gravity compensates with the full robot model; only joints between reference and sensor frames carry wrenches.
+ * Compensates gravity with the full robot model; only joints between reference and sensor frames carry wrenches.
  */
 class ForceTorqueBroadcaster : public controller_interface::ControllerInterface
 {
@@ -73,7 +75,7 @@ public:
 
   /**
    * @copydoc controller_interface::ControllerInterfaceBase::update
-   * @throws duatic::controllers::exceptions::MissingInterfaceValue if a state interface has no value.
+   * @note Returns ERROR if a state interface has no value.
    */
   controller_interface::return_type update(const rclcpp::Time& time, const rclcpp::Duration& period) override;
 
@@ -124,25 +126,31 @@ private:
     PointStamped position_msg;  // sensor point in reference_frame
   };
 
-  /// @brief Form of the wrench solve, chosen in on_configure().
-  enum class SolveMethod
+  /// @brief Whether the joint torques determine the wrenches, found in on_configure().
+  enum class WrenchProblem
   {
-    kLeastSquares,  // 6 * sensors <= active joints
-    kMinimumNorm,   // 6 * sensors > active joints
+    kOverdetermined = 0,   // 6 * sensors <= active joints, including the square case
+    kUnderdetermined = 1,  // 6 * sensors > active joints
   };
 
-  std::vector<Sensor> sensors_;  // in sensor_names order, set at on_configure
+  /// @brief Name and minimized quantity of each WrenchProblem, indexed by its underlying value.
+  static constexpr std::array<const char*, 2> kWrenchProblemDescriptions = {
+    "overdetermined, minimizing the joint torque error",
+    "underdetermined, minimizing the norm of the wrenches explaining the joint torques",
+  };
+
+  std::vector<Sensor> sensors_;  // in sensor_names order
 
   pinocchio::Model robot_model_;
   pinocchio::Data robot_data_;
   pinocchio::FrameIndex reference_frame_idx_ = 0;
   std::vector<Eigen::Index> active_joints_;  // velocity indices of the joints on any sensor chain, ascending
-  SolveMethod solve_method_ = SolveMethod::kLeastSquares;
+  WrenchProblem wrench_problem_ = WrenchProblem::kOverdetermined;
   double min_torque_scaling_length2_ = 0.0;  // [m^2] squared lower level of the torque scaling lengths
 
   rclcpp::Publisher<MeasuredTorques>::SharedPtr external_torques_pub_;  // none if topic_pub_frequency is 0
   realtime_tools::RealtimePublisher<MeasuredTorques>::UniquePtr external_torques_pub_realtime_;
-  MeasuredTorques external_torques_msg_;  // joint names set in on_configure()
+  MeasuredTorques external_torques_msg_;
 
   // topic publication timing
   rclcpp::Duration topics_pub_period_{ 0, 0 };  // zero if disabled
@@ -158,9 +166,10 @@ private:
   Eigen::VectorXd active_tau_;  // tau_ of the active joints
   Eigen::VectorXd torque_residuals_;  // active joint torques the wrenches do not explain
   double residual_norm_ = 0.0;        // norm of torque_residuals_, an indication of the estimation quality
-  Eigen::MatrixXd solver_matrix_;     // normal matrix of the smaller dimension, then its LDL^T factors
+  Eigen::MatrixXd solver_matrix_;     // Gram matrix of the smaller dimension, lower triangle
   Eigen::VectorXd solver_vector_;     // right-hand side, then solution
-  Eigen::Transpositions<Eigen::Dynamic, Eigen::Dynamic, Eigen::Index> solver_transpositions_;  // LDL^T pivoting
+  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver_eigen_;  // of solver_matrix_
+  Eigen::VectorXd solver_workspace_;
   Eigen::VectorXd wrenches_;  // per sensor: force, then torque about the sensor point, reference_frame axes
 
   /// @brief Registers q_ and tau_ per joint and residual_norm_ for ros2_control introspection, if enabled in params_.
@@ -171,9 +180,9 @@ private:
 
   /**
    * @brief Reads the joint positions into q_ and the joint torques into tau_.
-   * @throws duatic::controllers::exceptions::MissingInterfaceValue if a state interface has no value.
+   * @return False if a state interface has no value, leaving q_ and tau_ partly read.
    */
-  void read_states();
+  bool read_states();
 
   /// @brief Updates the joint and frame placements, the joint Jacobians and reference_jacobian_ from q_.
   void update_model();
@@ -201,18 +210,18 @@ private:
   void unscale_torques();
 
   /**
-   * @brief Estimates wrenches_ as the least squares fit of the active joint torques.
+   * @brief Estimates wrenches_ as the minimum norm least squares fit of the active joint torques.
    * @pre 6 * sensors <= active joints, and update_model() and compensate_dynamics() ran for q_.
-   * @note Not minimum norm: at singularities, the weakest wrench directions are damped towards zero.
+   * @note Unobservable wrench directions are zero; weakly sensed ones are damped smoothly.
    */
-  void estimate_wrenches_least_squares();
+  void estimate_overdetermined_wrenches();
 
   /**
-   * @brief Estimates wrenches_ as the minimum norm solution of the active joint torques.
+   * @brief Estimates wrenches_ as the minimum norm least squares fit of the active joint torques.
    * @pre 6 * sensors > active joints, and update_model() and compensate_dynamics() ran for q_.
-   * @note Unobservable wrench directions are zero; weak joint directions are damped.
+   * @note Unobservable wrench directions are zero; weakly sensed ones are damped smoothly.
    */
-  void estimate_wrenches_minimum_norm();
+  void estimate_underdetermined_wrenches();
 
   /**
    * @brief Publishes the sensor wrenches_ and the sensor points in reference_frame.
