@@ -1,0 +1,5 @@
+component: mecanum_odometry_broadcaster
+kind: controller
+plugin: duatic_controllers/MecanumOdometryBroadcaster
+description: Publishes the odometry of a mecanum base
+parameters: parameters/mecanum_odometry_broadcaster_parameters.yaml

@@ -1,0 +1,5 @@
+component: cartesian_pose_controller
+kind: controller
+plugin: duatic_controllers/CartesianPoseController
+description: Moves an end effector to a Cartesian pose
+parameters: parameters/cartesian_pose_controller_parameters.yaml

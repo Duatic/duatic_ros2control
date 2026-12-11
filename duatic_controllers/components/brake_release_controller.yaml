@@ -1,0 +1,5 @@
+component: brake_release_controller
+kind: controller
+plugin: duatic_controllers/BrakeReleaseController
+description: Releases and engages the brakes of the drives
+parameters: parameters/brake_release_controller_parameters.yaml
