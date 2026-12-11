@@ -80,7 +80,8 @@ hardware_interface::CallbackReturn DuaDriveInterface::init(const DuaDriveInterfa
     .timeStep = 0.001,
     .doBusDiagnosis = false,
     .logErrorCounters = false,
-    .rtCpu = first_isolated_cpu()
+    .rtPrio = params.ethercat_thread_priority.value_or(ecat_master::EthercatMasterConfiguration{}.rtPrio),
+    .rtCpu = params.ethercat_thread_cpu ? *params.ethercat_thread_cpu : first_isolated_cpu()
   };  // TODO(firesurfer) set timestep according to the update rate of ros2control (or spin asynchronously)
 
   // Obtain an instance of the bus from the singleton - if there is no instance it will be created

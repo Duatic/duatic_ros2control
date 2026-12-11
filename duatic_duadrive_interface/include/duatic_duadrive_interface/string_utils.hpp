@@ -27,7 +27,9 @@
 #include <string>
 #include <string_view>
 #include <algorithm>
+#include <charconv>
 #include <stdexcept>
+#include <system_error>
 
 namespace utils
 {
@@ -52,6 +54,27 @@ namespace utils
     return true;
   }
   throw std::invalid_argument("Passed string could not be interpreted as bool: " + std::string(s));
+}
+
+/**
+ * @brief Interpret a string as a whole number
+ * Whitespace around the number is ignored
+ *
+ * @throw std::invalid_argument if the string is not a whole number that fits an int
+ */
+[[nodiscard]] inline int str_to_int(std::string_view s)
+{
+  const auto first = s.find_first_not_of(" \t\n\r");
+  if (first != std::string_view::npos) {
+    const auto* begin = s.data() + first;
+    const auto* end = s.data() + s.find_last_not_of(" \t\n\r") + 1;
+    int value{};
+    const auto [parsed_to, error] = std::from_chars(begin, end, value);
+    if (error == std::errc{} && parsed_to == end) {
+      return value;
+    }
+  }
+  throw std::invalid_argument("Passed string could not be interpreted as a whole number: " + std::string(s));
 }
 
 }  // namespace utils

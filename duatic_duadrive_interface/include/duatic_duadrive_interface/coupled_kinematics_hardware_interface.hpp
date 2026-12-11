@@ -50,6 +50,7 @@
 #include <duatic_duadrive_interface/string_utils.hpp>
 #include <duatic_duadrive_interface/duadrive_interface_base.hpp>
 #include <duatic_duadrive_interface/duadrive_interface_mock.hpp>
+#include <duatic_duadrive_interface/ethercat_thread_settings.hpp>
 #include <duatic_duadrive_interface/coupled_kinematics_translator.hpp>
 #include <duatic_duadrive_interface/coupled_kinematics_types.hpp>
 #include <duatic_duadrive_interface/coupled_kinematics_position_limiter.hpp>
@@ -188,6 +189,12 @@ public:
       return hardware_interface::CallbackReturn::FAILURE;
     }
 
+    // Optional real-time settings of the EtherCAT thread, the same for every drive of this component
+    const auto ethercat_thread = parse_ethercat_thread_settings(system_info.hardware_info.hardware_parameters, logger_);
+    if (!ethercat_thread) {
+      return hardware_interface::CallbackReturn::FAILURE;
+    }
+
     // Create DuaDriveInterface instances
     RCLCPP_INFO_STREAM(logger_, "Start with drives: detected " << system_info.hardware_info.joints.size()
                                                                << " joints in the hardware info");
@@ -291,6 +298,8 @@ public:
           .maximum_joint_effort = 0.0,
           .maximum_joint_velocity = 0.0,
           .communication_timeout = communication_timeout,
+          .ethercat_thread_cpu = ethercat_thread->cpu,
+          .ethercat_thread_priority = ethercat_thread->priority,
       });
     }
 
