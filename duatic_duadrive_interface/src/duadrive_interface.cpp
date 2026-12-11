@@ -25,6 +25,7 @@
 
 /*stl*/
 #include <filesystem>
+#include <fstream>
 
 /*drive sdk*/
 #include "ecat_sdk_master/EthercatMasterSingleton.hpp"
@@ -35,6 +36,23 @@
 
 namespace duatic::duadrive_interface
 {
+
+namespace
+{
+/**
+ * @brief First CPU the kernel isolates from the scheduler (isolcpus).
+ * @return The CPU number, or -1 when no CPU is isolated.
+ */
+int first_isolated_cpu()
+{
+  std::ifstream isolated("/sys/devices/system/cpu/isolated");
+  int cpu = -1;
+  if (!(isolated >> cpu)) {
+    return -1;
+  }
+  return cpu;
+}
+}  // namespace
 
 DuaDriveInterface::DuaDriveInterface(rclcpp::Logger logger) : DuaDriveInterfaceBase(logger)
 {
@@ -61,7 +79,9 @@ hardware_interface::CallbackReturn DuaDriveInterface::init(const DuaDriveInterfa
     .networkInterface = ethercat_bus,
     .timeStep = 0.001,
     .doBusDiagnosis = false,
-    .logErrorCounters = false
+    .logErrorCounters = false,
+    .rtPrio = params.ethercat_thread_priority.value_or(ecat_master::EthercatMasterConfiguration{}.rtPrio),
+    .rtCpu = params.ethercat_thread_cpu ? *params.ethercat_thread_cpu : first_isolated_cpu()
   };  // TODO(firesurfer) set timestep according to the update rate of ros2control (or spin asynchronously)
 
   // Obtain an instance of the bus from the singleton - if there is no instance it will be created
