@@ -1,0 +1,5 @@
+component: freeze_controller
+kind: controller
+plugin: duatic_controllers/FreezeController
+description: Holds the joints where they are
+parameters: parameters/freeze_controller_parameters.yaml

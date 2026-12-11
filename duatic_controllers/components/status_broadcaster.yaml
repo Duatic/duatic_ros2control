@@ -1,0 +1,5 @@
+component: status_broadcaster
+kind: controller
+plugin: duatic_controllers/StatusBroadcaster
+description: Publishes the status of the drives
+parameters: parameters/duadrive_status_broadcaster_parameters.yaml
