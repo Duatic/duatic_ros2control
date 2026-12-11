@@ -37,6 +37,11 @@
 #include <hardware_interface/loaned_command_interface.hpp>
 #include <hardware_interface/loaned_state_interface.hpp>
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
+// Optional: switching the self-collision detection of the hardware (like the coupled kinematics hardware interface)
+#if __has_include(<duatic_collision/collision_interface.hpp>)
+#define DUATIC_COLLISION_EXISTS
+#include <cstdint>
+#endif
 #include "controller_interface/chainable_controller_interface.hpp"
 
 // ROS2
@@ -102,16 +107,29 @@ private:
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> joint_i_gain_command_interfaces_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> effort_reference_interfaces_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> brake_target_command_interfaces_;
+#ifdef DUATIC_COLLISION_EXISTS
+  // Per system of collision_systems: collision_request (uint32), written to switch the collision detection
+  std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> collision_request_interfaces_;
+#endif
 
   std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> joint_position_state_interfaces_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> joint_velocity_state_interfaces_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> brake_released_state_interfaces_;
+#ifdef DUATIC_COLLISION_EXISTS
+  // Per system of collision_systems: collision_state (uint32)
+  std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> collision_state_interfaces_;
+#endif
 
   rclcpp::Client<controller_manager_msgs::srv::SwitchController>::SharedPtr switch_controller_client_;
   rclcpp::Time last_status_log_time_;
   std::vector<JointProbe> probes_;
   std::vector<double> coupling_;
   std::vector<double> joint_velocities_;
+#ifdef DUATIC_COLLISION_EXISTS
+  // Per system of collision_systems: whether the controller switched its collision detection off (and has to switch it
+  // on again)
+  std::vector<bool> collision_switched_off_;
+#endif
 
   /**
    * @brief whether every drive reports its brake as released
@@ -158,6 +176,17 @@ private:
    * @brief the configured joints as the gravity compensation prefixes their effort references
    */
   std::vector<std::string> reference_joint_names() const;
+#ifdef DUATIC_COLLISION_EXISTS
+  /**
+   * @brief switch off the collision detection of the collision_systems that have it on, and remember which
+   * @return false if a collision_state cannot be read
+   */
+  bool disable_collision_detection();
+  /**
+   * @brief switch the collision detection on again for the systems that had it on before the activation
+   */
+  void restore_collision_detection();
+#endif
   /**
    * @brief ask the controller manager to deactivate this controller
    */

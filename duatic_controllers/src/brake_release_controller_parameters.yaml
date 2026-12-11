@@ -33,6 +33,12 @@ brake_release_controller:
     description: "Service of the controller manager the controller calls to deactivate itself"
     validation:
       not_empty<>: null
+  collision_systems:  # Only used if collision detection exists
+    type: string_array
+    default_value: []
+    description: "Systems whose self-collision detection is switched off while the controller is active"
+    validation:
+      unique<>: null
   mode:
     type: string
     default_value: "auto"

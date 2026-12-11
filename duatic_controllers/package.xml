@@ -30,6 +30,7 @@
   <depend>eigen</depend>
   <depend>pinocchio</depend>
   <depend>proxsuite</depend>
+  <depend>duatic_collision</depend>
 
   <!-- PRIVATE: used only in sources -->
   <build_depend>pluginlib</build_depend>

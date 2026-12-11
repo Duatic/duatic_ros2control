@@ -24,6 +24,15 @@ foreach(dep IN LISTS PUBLIC_DEPENDENCIES)
   find_package(${dep} REQUIRED)
 endforeach()
 
+# Optional: self-collision detection of the coupled kinematics interface. The headers detect it with __has_include
+find_package(duatic_collision QUIET)
+if(duatic_collision_FOUND)
+  list(APPEND PUBLIC_DEPENDENCY_TARGETS duatic_collision::duatic_collision)
+  list(APPEND PUBLIC_DEPENDENCIES duatic_collision)
+else()
+  message(WARNING "duatic_collision not found: building without self-collision detection")
+endif()
+
 # ---- Targets --------------------------------------------------------------
 add_library(${PROJECT_NAME} SHARED
   src/dynamic_model/pinocchio_model.cpp
