@@ -25,6 +25,7 @@
 
 /*stl*/
 #include <filesystem>
+#include <fstream>
 
 /*project*/
 #include "duatic_duadrive_interface/duadrive_interface.hpp"
@@ -32,6 +33,23 @@
 
 namespace duatic::duadrive_interface
 {
+
+namespace
+{
+/**
+ * @brief First CPU the kernel isolates from the scheduler (isolcpus).
+ * @return The CPU number, or -1 when no CPU is isolated.
+ */
+int first_isolated_cpu()
+{
+  std::ifstream isolated("/sys/devices/system/cpu/isolated");
+  int cpu = -1;
+  if (!(isolated >> cpu)) {
+    return -1;
+  }
+  return cpu;
+}
+}  // namespace
 
 DuaDriveInterface::DuaDriveInterface(rclcpp::Logger logger) : DuaDriveInterfaceBase(logger)
 {
