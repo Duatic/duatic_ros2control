@@ -131,7 +131,7 @@ private:
     PointStamped position_msg;  // sensor point in reference_frame
   };
 
-  /// @brief Minimum period [ms] between log messages of the same kind from update(), i.e. at most 10 Hz.
+  /// @brief Minimum period [ms] between log messages of the same kind from read_states() and update(), i.e. at most 10 Hz.
   static constexpr std::int64_t kUpdateLogThrottlePeriodMs = 100;
 
   /**
@@ -172,8 +172,8 @@ private:
   Eigen::MatrixXd previous_mass_matrix_;  // upper triangle of M of the previous update
   Eigen::VectorXd previous_torque_balance_;  // C v + g - tau_ of the previous update, sign flipped to outside
   Eigen::VectorXd velocity_change_;          // v_ - previous_v_, workspace
-  Eigen::VectorXd inertial_tau_;             // inertial torques over the velocity change, times 2, workspace
-  Eigen::VectorXd external_tau_;             // torques applied from outside, all joints
+  Eigen::VectorXd inertial_tau_;  // (M + previous M)(v_ - previous_v_), twice the inertial impulse, workspace
+  Eigen::VectorXd external_tau_;  // torques applied from outside, all joints
 
   // topic publication timing
   rclcpp::Duration topics_pub_period_{ 0, 0 };               // zero if disabled

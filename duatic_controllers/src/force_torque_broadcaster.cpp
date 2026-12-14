@@ -110,7 +110,7 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     return controller_interface::CallbackReturn::ERROR;
   }
 
-  // read_states() reads one position and torque per joint directly into q_ and tau_, which requires 1-DOF joints
+  // read_states() reads one position, velocity and torque per joint into q_, v_ and tau_, which requires 1-DOF joints
   for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
     if ((robot_model_.joints[j].nq() != 1) || (robot_model_.joints[j].nv() != 1)) {
       RCLCPP_ERROR(get_node()->get_logger(),

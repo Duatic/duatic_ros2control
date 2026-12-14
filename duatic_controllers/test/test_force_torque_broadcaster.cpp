@@ -916,7 +916,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, CompensatesInertialAndCoriolisTorques)
       set_state(model.names[j], "effort", actuator[idx]);
     }
   };
-  // returns the largest error of the estimated external torques once the start has decayed by exp(-2 pi 20 Hz 0.5 s)
+  // returns the largest error of the estimated external torques once the start has decayed for 0.5 s at kBandwidth
   const auto max_error_at = [&](const double period) {
     // activation starts the estimation at the first samples
     set_states_at(0.0);
