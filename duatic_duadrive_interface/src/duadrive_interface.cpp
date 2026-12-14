@@ -25,6 +25,7 @@
 
 /*stl*/
 #include <filesystem>
+#include <fstream>
 
 /*project*/
 #include "duatic_duadrive_interface/duadrive_interface.hpp"
@@ -32,6 +33,23 @@
 
 namespace duatic::duadrive_interface
 {
+
+namespace
+{
+/**
+ * @brief First CPU the kernel isolates from the scheduler (isolcpus).
+ * @return The CPU number, or -1 when no CPU is isolated.
+ */
+int first_isolated_cpu()
+{
+  std::ifstream isolated("/sys/devices/system/cpu/isolated");
+  int cpu = -1;
+  if (!(isolated >> cpu)) {
+    return -1;
+  }
+  return cpu;
+}
+}  // namespace
 
 DuaDriveInterface::DuaDriveInterface(rclcpp::Logger logger) : DuaDriveInterfaceBase(logger)
 {
@@ -56,10 +74,15 @@ hardware_interface::CallbackReturn DuaDriveInterface::init(const DuaDriveInterfa
   const ecat_interface::EthercatBus::Parameters ecat_master_config = {
     .interface = ethercat_bus, .dc_cycle_time = std::chrono::nanoseconds(1000000)
   };  // TODO(firesurfer) set timestep according to the update rate of ros2control (or spin asynchronously)
+  const ecat_interface::ExecutorParameters executor_params = {
+    .realtime_priority =
+        params.ethercat_thread_priority.value_or(ecat_interface::ExecutorParameters{}.realtime_priority),
+    .desired_cpu_core = params.ethercat_thread_cpu ? *params.ethercat_thread_cpu : first_isolated_cpu()
+  };
 
   // Obtain an instance of the bus from the singleton - if there is no instance it will be created
   ecat_bus_handle_ = EthercatBusSingleton::instance().aquire_bus(
-      ecat_master_config, std::bind(&DuaDriveInterface::on_bus_startup_finished, this));
+      ecat_master_config, executor_params, std::bind(&DuaDriveInterface::on_bus_startup_finished, this));
 
   const auto joint_name = params.joint_name;
   logger_ = rclcpp::get_logger("DuaDriveHardwareInterface_" + joint_name);

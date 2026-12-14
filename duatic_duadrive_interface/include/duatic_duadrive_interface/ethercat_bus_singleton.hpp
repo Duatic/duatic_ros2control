@@ -54,17 +54,20 @@ private:
   struct InternalHandle
   {
     std::shared_ptr<EthercatBus> ecat_bus;
+    ecat_interface::ExecutorParameters executor_params;
     std::unique_ptr<SingleBusExecutor> executor;
     std::atomic_bool running{ false };
     int reference_count{ 0 };
     std::map<int, bool> handles_ready;
     std::vector<StartupFinishedCb> startup_finished_callbacks{ nullptr };
-    InternalHandle(const std::shared_ptr<EthercatBus>& ecat_bus_, StartupFinishedCb cb_startup_finished_)
-      : ecat_bus(ecat_bus_), startup_finished_callbacks({ cb_startup_finished_ })
+    InternalHandle(const std::shared_ptr<EthercatBus>& ecat_bus_,
+                   const ecat_interface::ExecutorParameters& executor_params_, StartupFinishedCb cb_startup_finished_)
+      : ecat_bus(ecat_bus_), executor_params(executor_params_), startup_finished_callbacks({ cb_startup_finished_ })
     {
     }
     InternalHandle(InternalHandle&& o)
       : ecat_bus(o.ecat_bus)
+      , executor_params(o.executor_params)
       , reference_count(o.reference_count)
       , handles_ready(o.handles_ready)
       , startup_finished_callbacks(o.startup_finished_callbacks)
@@ -88,8 +91,10 @@ public:
    * If there is already a bus active for the given instance we simply reuse it and return it
    * @note Using this methods enforces asynchronous spinning of the master in this class
    * @note In case the "new" ethercat master configuration does not match the existing one only a warning is printed!
+   * @note The executor parameters of the first caller for an interface are used, later ones are ignored
    */
-  Handle aquire_bus(const EthercatBus::Parameters& config, StartupFinishedCb cb_startup_finished = nullptr)
+  Handle aquire_bus(const EthercatBus::Parameters& config, const ecat_interface::ExecutorParameters& executor_params,
+                    StartupFinishedCb cb_startup_finished = nullptr)
   {
     // Give it at least some thread safety
     std::lock_guard<std::mutex> guard(lock_);
@@ -100,7 +105,7 @@ public:
       auto master = std::make_shared<EthercatBus>(config);
       master->initialize();
 
-      handles_.emplace(config.interface, InternalHandle{ master, cb_startup_finished });
+      handles_.emplace(config.interface, InternalHandle{ master, executor_params, cb_startup_finished });
     } else {
       handles_.at(config.interface).startup_finished_callbacks.push_back(cb_startup_finished);
     }
@@ -184,7 +189,8 @@ public:
 
     // Start executor
     internal_handle_ptr->ecat_bus->activate();
-    internal_handle_ptr->executor = std::make_unique<SingleBusExecutor>(internal_handle_ptr->ecat_bus);
+    internal_handle_ptr->executor =
+        std::make_unique<SingleBusExecutor>(internal_handle_ptr->ecat_bus, internal_handle_ptr->executor_params);
     internal_handle_ptr->executor->spin();
     return true;
   }
