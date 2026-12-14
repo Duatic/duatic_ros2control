@@ -74,10 +74,15 @@ hardware_interface::CallbackReturn DuaDriveInterface::init(const DuaDriveInterfa
   const ecat_interface::EthercatBus::Parameters ecat_master_config = {
     .interface = ethercat_bus, .dc_cycle_time = std::chrono::nanoseconds(1000000)
   };  // TODO(firesurfer) set timestep according to the update rate of ros2control (or spin asynchronously)
+  const ecat_interface::ExecutorParameters executor_params = {
+    .realtime_priority =
+        params.ethercat_thread_priority.value_or(ecat_interface::ExecutorParameters{}.realtime_priority),
+    .desired_cpu_core = params.ethercat_thread_cpu ? *params.ethercat_thread_cpu : first_isolated_cpu()
+  };
 
   // Obtain an instance of the bus from the singleton - if there is no instance it will be created
   ecat_bus_handle_ = EthercatBusSingleton::instance().aquire_bus(
-      ecat_master_config, std::bind(&DuaDriveInterface::on_bus_startup_finished, this));
+      ecat_master_config, executor_params, std::bind(&DuaDriveInterface::on_bus_startup_finished, this));
 
   const auto joint_name = params.joint_name;
   logger_ = rclcpp::get_logger("DuaDriveHardwareInterface_" + joint_name);
