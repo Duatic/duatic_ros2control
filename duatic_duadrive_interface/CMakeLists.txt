@@ -80,6 +80,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_communication_timeout
     ${PROJECT_NAME}
   )
+  ament_add_gtest(test_ethercat_thread_settings
+    test/test_ethercat_thread_settings.cpp
+  )
+  target_link_libraries(test_ethercat_thread_settings
+    ${PROJECT_NAME}
+  )
 endif()
 
 # ---- Install & export -----------------------------------------------------

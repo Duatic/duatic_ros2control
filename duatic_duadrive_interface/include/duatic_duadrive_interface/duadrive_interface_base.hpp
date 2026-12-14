@@ -28,6 +28,7 @@
 // System
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <thread>
@@ -60,6 +61,10 @@ struct DuaDriveInterfaceParameters
   double maximum_joint_velocity{};
   // interval after which we assume there is a communication issue
   std::chrono::milliseconds communication_timeout{ 100 };
+  // CPU the EtherCAT thread is pinned to, -1 to leave it unpinned; unset for the first isolated CPU
+  std::optional<int> ethercat_thread_cpu{};
+  // real-time priority of the EtherCAT thread; unset for the default of the EtherCAT master
+  std::optional<int> ethercat_thread_priority{};
 };
 struct DuaDriveInterfaceInfo
 {
@@ -169,6 +174,14 @@ public:
    */
   virtual void reset_brake_released()
   {
+  }
+  /**
+   * @brief write the brake target state recorded by write() to the drive
+   * @return true if a write was attempted, which blocks the caller for one SDO round-trip
+   */
+  virtual bool write_pending_brake_target()
+  {
+    return false;
   }
 
   void stage_command(const DuaDriveInterfaceCommands command)
