@@ -77,7 +77,7 @@ public:
 
   /**
    * @copydoc controller_interface::ControllerInterfaceBase::update
-   * @note Returns ERROR if a state interface has no value.
+   * @note Returns ERROR if a state interface has no finite value.
    */
   controller_interface::return_type update(const rclcpp::Time& time, const rclcpp::Duration& period) override;
 
@@ -96,7 +96,7 @@ public:
 
   /**
    * @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_activate
-   * @note Fails if a state interface has no value.
+   * @note Fails if a state interface has no finite value.
    */
   controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State& previous_state) override;
 
@@ -111,13 +111,6 @@ private:
   /// @brief Configuration and output of a virtual sensor.
   struct Sensor
   {
-    /// @brief Creates a sensor without frame and publisher.
-    explicit Sensor(const force_torque_broadcaster::Params::Sensors::MapSensorNames& sensor_params)
-      : params(sensor_params)
-    {
-    }
-
-    const force_torque_broadcaster::Params::Sensors::MapSensorNames& params;  // entry of params_'s sensor map
     pinocchio::FrameIndex sensor_frame_idx = 0;  // added frame at the sensor_position offset of sensor_frame
     double torque_scaling_length = 1.0;          // [m] current scaling of the torque rows to force units
     double inverse_angular_norm2 = 1.0;          // 1 / max(revolute chain joints, 1)
@@ -131,12 +124,12 @@ private:
     PointStamped position_msg;  // sensor point in reference_frame
   };
 
-  /// @brief Minimum period [ms] between log messages of the same kind from read_states() and update(), i.e. at most 10 Hz.
+  /// @brief Minimum period [ms] between repeated log messages of read_states(), i.e. at most 10 Hz.
   static constexpr std::int64_t kUpdateLogThrottlePeriodMs = 100;
 
   /**
    * @brief Lower level of the torque scaling lengths per min_lever_arm.
-   * @note Bounds the damping of torque directions to a relative (1 / 100)^2 for sensors with a revolute chain joint.
+   * @note Bounds the damping of torque directions sensed by a full revolute axis to a relative (1 / 100)^2.
    */
   static constexpr double kTorqueFloorPerMinLeverArm = 100.0;
 
@@ -207,16 +200,16 @@ private:
 
   /**
    * @brief Reads the joint positions into q_, the joint velocities into v_ and the joint torques into tau_.
-   * @return False if a state interface has no value, leaving q_, v_ and tau_ partly read.
+   * @return False if a state interface has no finite value, leaving q_, v_ and tau_ partly read.
    */
   bool read_states();
 
-  /// @brief Runs the joint pass of the dynamics for q_ and v_, then the placements of the reference and sensor frames
-  /// and reference_jacobian_.
+  /// @brief Runs the joint pass of the dynamics for q_ and v_, then reference_jacobian_ and the reference frame
+  /// placement.
   void update_model();
 
   /**
-   * @brief Computes the unscaled rows of jacobians_ of a sensor, in reference_frame axes.
+   * @brief Computes the unscaled rows of jacobians_ of a sensor, in reference_frame axes, and its frame placement.
    * @param sensor_index Index into sensors_.
    * @pre update_model() ran for q_.
    */
@@ -250,21 +243,15 @@ private:
 
   /**
    * @brief Estimates wrenches_ fitting the active joint torques, each direction weighted by its accuracy.
-   * @pre 6 * sensors <= active joints, and update_model() and estimate_external_torques() ran for q_.
-   * @note Directions sensed through lever arms below min_lever_arm fade out smoothly; unobservable ones are zero.
+   * @pre update_model() and estimate_external_torques() ran for q_.
+   * @note Forces sensed through lever arms below min_lever_arm fade out smoothly; unobservable directions are zero.
    */
-  void estimate_overdetermined_wrenches();
-
-  /**
-   * @brief Estimates wrenches_ fitting the active joint torques, each direction weighted by its accuracy.
-   * @pre 6 * sensors > active joints, and update_model() and estimate_external_torques() ran for q_.
-   * @note Directions sensed through lever arms below min_lever_arm fade out smoothly; unobservable ones are zero.
-   */
-  void estimate_underdetermined_wrenches();
+  void estimate_wrenches();
 
   /**
    * @brief Publishes the sensor wrenches_ and the sensor points in reference_frame.
    * @param stamp Header stamp of the published messages.
+   * @pre update_model() and estimate_wrenches() ran for q_, which set the reference and sensor frame placements.
    */
   void publish_wrenches(const rclcpp::Time& stamp);
 

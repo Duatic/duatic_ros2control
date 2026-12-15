@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <cmath>
+#include <limits>
 #include <numbers>  // NOLINT(build/include_order)
 #include <optional>
 #include <string>
@@ -37,6 +38,8 @@
 #include <vector>
 
 #include <Eigen/Core>  // NOLINT(build/include_order)
+#include <pinocchio/algorithm/compute-all-terms.hpp>
+#include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
 #include <pinocchio/parsers/urdf.hpp>
 #include <duatic_controller_msgs/msg/measured_torques.hpp>
@@ -151,8 +154,7 @@ protected:
 
   /**
    * @brief Initializes the broadcaster with the given parameters.
-   * @param parameters Node parameter overrides applied at init, external_torque_bandwidth kPassThroughBandwidth if
-   * unset.
+   * @param parameters Node parameter overrides, by default with external_torque_bandwidth kPassThroughBandwidth.
    * @param urdf Robot description.
    */
   void init(std::vector<rclcpp::Parameter> parameters, const std::string& urdf = kUrdf)
@@ -175,6 +177,8 @@ protected:
 
   /**
    * @brief Waits until a topic has the expected number of publishers.
+   * @param topic Full topic name.
+   * @param expected Number of publishers to wait for, at most 1 s.
    * @return The last observed number of publishers.
    */
   std::size_t wait_for_publishers(const std::string& topic, const std::size_t expected)
@@ -187,7 +191,10 @@ protected:
     return count;
   }
 
-  /// @brief Returns the types of a topic as seen in the ROS graph.
+  /**
+   * @brief Returns the types of a topic as seen in the ROS graph.
+   * @param topic Full topic name.
+   */
   std::vector<std::string> topic_types(const std::string& topic)
   {
     const std::map<std::string, std::vector<std::string>> topics = controller_.get_node()->get_topic_names_and_types();
@@ -234,6 +241,20 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, UsesTopicPrefixAndSuffix)
   EXPECT_EQ(wait_for_publishers("/ftb/external_torques", 0), 0u);
 }
 
+TEST_F(ForceTorqueBroadcasterConfigureTest, RejectsEmptyTopicSuffixes)
+{
+  for (const std::string suffix : { "sensor_wrench_suffix", "sensor_position_suffix", "external_torques_suffix" }) {
+    std::vector<rclcpp::Parameter> parameters = kTwoSensors;
+    parameters.emplace_back(suffix, "");
+    duatic::controllers::ForceTorqueBroadcaster controller;
+    controller_interface::ControllerInterfaceParams params;
+    params.controller_name = kControllerName;
+    params.robot_description = kUrdf;
+    params.node_options = controller.define_custom_node_options().parameter_overrides(parameters);
+    EXPECT_EQ(controller.init(params), controller_interface::return_type::ERROR) << suffix;
+  }
+}
+
 TEST_F(ForceTorqueBroadcasterConfigureTest, ZeroTopicFrequencyCreatesNoTopics)
 {
   std::vector<rclcpp::Parameter> parameters = kTwoSensors;
@@ -254,8 +275,8 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, CleanupRemovesTheTopics)
   ASSERT_EQ(wait_for_publishers("/ftb/left/wrench", 1), 1u);
 
   ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
-  for (const std::string topic :
-       { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position" }) {
+  for (const std::string topic : { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position",
+                                   "/ftb/external_torques" }) {
     EXPECT_EQ(wait_for_publishers(topic, 0), 0u) << topic;
   }
 }
@@ -267,8 +288,8 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, ReconfigureKeepsOnePublisherPerTopic
   ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
   ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 
-  for (const std::string topic :
-       { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position" }) {
+  for (const std::string topic : { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position",
+                                   "/ftb/external_torques" }) {
     EXPECT_EQ(wait_for_publishers(topic, 1), 1u) << topic;
   }
 }
@@ -282,8 +303,8 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, FailedConfigureCreatesNoTopics)
   });
   EXPECT_NE(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 
-  for (const std::string topic :
-       { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position" }) {
+  for (const std::string topic : { "/ftb/left/wrench", "/ftb/right/wrench", "/ftb/left/position", "/ftb/right/position",
+                                   "/ftb/external_torques" }) {
     EXPECT_EQ(wait_for_publishers(topic, 0), 0u) << topic;
   }
 }
@@ -305,7 +326,7 @@ std::vector<rclcpp::Parameter> sensor_parameters(const std::string& reference_fr
 }
 }  // namespace
 
-TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsAndEffortsOfAllModelJoints)
+TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsVelocitiesAndEffortsOfAllModelJoints)
 {
   init(sensor_parameters("torso", { "left_flange" }));
   ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
@@ -386,7 +407,9 @@ protected:
 
   /**
    * @brief Sets the value the hardware reports for a joint state interface.
+   * @param joint Joint name.
    * @param interface Interface name, e.g. position or effort.
+   * @param value Reported value.
    */
   void set_state(const std::string& joint, const std::string& interface, const double value)
   {
@@ -402,6 +425,7 @@ protected:
   /**
    * @brief Runs updates until a message stamped by one of them, after the first, arrives on the topic.
    * @tparam Msg Message type with a header.
+   * @param topic Full topic name.
    * @return The first such message, or nothing if none arrived within 5 s.
    * @note The first update lets a state change pass the trapezoidal integration of the external torques.
    */
@@ -558,7 +582,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, RunsWithIntrospectionAcrossReconfigura
   ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
 
-  // configuring again registers the resized q_ and tau_ anew
+  // configuring again registers the resized q_ and external_tau_ anew
   configure_and_activate();
   set_state("left_joint", "effort", 2.0);
   const std::optional<duatic_controller_msgs::msg::MeasuredTorques> msg =
@@ -574,6 +598,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesOverdeterminedForceAboutTheSe
           { "sensor_names", std::vector<std::string>{ "tool" } },
           { "sensors.tool.sensor_frame", "tool" },
           { "sensors.tool.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
+          { "min_lever_arm", 1e-5 },
       },
       six_joint_arms_urdf({ "" }));
   // a force of 1 N along x at 0.1 m above the joints loads px and, through its lever, ry
@@ -640,7 +665,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, AttenuatesEachDirectionBySensingStreng
                                                                                                           "wrench");
   ASSERT_TRUE(msg);
   // gain s / (s + min_lever_arm^2): a force sensed as strongly as min_lever_arm loses half,
-  // a torque at the floor scaling length 100 * min_lever_arm (plus the RMS lever arm 1) almost nothing
+  // a torque at the floor scaling length 100 * min_lever_arm (plus the lever arm per revolute joint, 1) almost nothing
   constexpr double kDamping = kMinLeverArm * kMinLeverArm;
   constexpr double kTorqueStrength = 1.0 + (100.0 * kMinLeverArm) * (100.0 * kMinLeverArm);
   expect_wrench(*msg, "base_link", Eigen::Vector3d(1.0 / (1.0 + kDamping), 0.0, 0.0),
@@ -755,6 +780,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, EstimatesSeparateOverdeterminedSensors
           { "sensors.left.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
           { "sensors.right.sensor_frame", "right_tool" },
           { "sensors.right.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
+          { "min_lever_arm", 1e-5 },
       },
       six_joint_arms_urdf({ "left_", "right_" }));
   // a force of 1 N along x on the left sensor only, through its lever also loading left_ry
@@ -833,6 +859,30 @@ TEST_F(ForceTorqueBroadcasterPublishTest, MinimizesTheJointTorqueErrorWhenOverde
   EXPECT_NEAR(*unexplained, std::sqrt(2.0), 1e-6);
 }
 
+TEST_F(ForceTorqueBroadcasterPublishTest, AccountsForTheReferenceRotationAtTheSensorPoint)
+{
+  activate(
+      {
+          { "reference_frame", "left_tool" },
+          { "sensor_names", std::vector<std::string>{ "right" } },
+          { "sensors.right.sensor_frame", "right_tool" },
+          { "sensors.right.sensor_position", std::vector<double>{ 0.0, 0.0, 0.1 } },
+          { "min_lever_arm", 1e-5 },
+      },
+      six_joint_arms_urdf({ "left_", "right_" }));
+  // a force of 1 N along x at 0.1 m above both tools loads the y joints through its lever, left_ry only by the
+  // reference rotation about y moving the sensor point
+  set_state("right_px", "effort", -1.0);
+  set_state("right_ry", "effort", -0.1);
+  set_state("left_px", "effort", 1.0);
+  set_state("left_ry", "effort", 0.1);
+
+  const std::optional<geometry_msgs::msg::WrenchStamped> msg = receive<geometry_msgs::msg::WrenchStamped>("/ftb/right/"
+                                                                                                          "wrench");
+  ASSERT_TRUE(msg);
+  expect_wrench(*msg, "left_tool", Eigen::Vector3d(1.0, 0.0, 0.0), Eigen::Vector3d::Zero());
+}
+
 TEST_F(ForceTorqueBroadcasterPublishTest, FollowsExternalTorquesAsFirstOrderLowPass)
 {
   constexpr double kBandwidth = 20.0;
@@ -853,6 +903,7 @@ TEST_F(ForceTorqueBroadcasterPublishTest, FollowsExternalTorquesAsFirstOrderLowP
   // a step of 1 Nm from outside enters halfway in the period it occurs, by the trapezoidal rule
   set_state("left_joint", "effort", -1.0);
   double error = 1.0 - external_torque_after(1e-3);
+  EXPECT_NEAR(error, 1.0 - 0.5 * (1.0 - std::exp(-2.0 * std::numbers::pi * kBandwidth * 1e-3)), 1e-12);
   // from then on the error decays as a first-order low-pass, also for irregular periods
   for (const double period : { 1e-3, 2.5e-3, 0.5e-3, 1e-2 }) {
     const double next_error = 1.0 - external_torque_after(period);
@@ -883,6 +934,14 @@ TEST_F(ForceTorqueBroadcasterPublishTest, StartsFromTheStatesAtActivation)
   ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1e-3)),
             controller_interface::return_type::OK);
   EXPECT_EQ(introspected("external_tau_left_joint"), std::optional<double>(1.0));
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, FailsForNonFiniteStates)
+{
+  activate(kTwoSensors);
+  set_state("left_joint", "velocity", std::numeric_limits<double>::quiet_NaN());
+  EXPECT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1e-2)),
+            controller_interface::return_type::ERROR);
 }
 
 TEST_F(ForceTorqueBroadcasterPublishTest, CompensatesInertialAndCoriolisTorques)
@@ -950,4 +1009,32 @@ TEST_F(ForceTorqueBroadcasterPublishTest, CompensatesInertialAndCoriolisTorques)
   EXPECT_LT(error_1khz, 1e-4 * max_dynamic_torque);
   // only the trapezoidal integration error remains, quartered by halving the period
   EXPECT_NEAR(error_1khz / error_2khz, 4.0, 0.2) << error_1khz << " Nm at 1 kHz, " << error_2khz << " Nm at 2 kHz";
+}
+
+// the broadcaster reads the frame placements the frame Jacobians set, which pinocchio does not document
+TEST(PinocchioFrameJacobian, SetsTheFramePlacement)
+{
+  pinocchio::Model model;
+  pinocchio::urdf::buildModelFromXML(kUrdf, model);
+  // an offset frame, as the broadcaster adds for each sensor
+  const pinocchio::FrameIndex flange_idx = model.getFrameId("left_flange");
+  const pinocchio::Frame& flange = model.frames[flange_idx];
+  const pinocchio::FrameIndex offset_idx = model.addFrame(
+      pinocchio::Frame("offset", flange.parentJoint, flange_idx,
+                       flange.placement * pinocchio::SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.0, 0.0, 0.1)),
+                       pinocchio::OP_FRAME));
+  pinocchio::Data data(model);
+  pinocchio::Data expected(model);
+  const Eigen::VectorXd q = Eigen::Vector3d(0.3, -0.7, 1.1);
+  const Eigen::VectorXd v = Eigen::VectorXd::Zero(model.nv);
+  pinocchio::computeAllTerms(model, data, q, v);
+  pinocchio::computeAllTerms(model, expected, q, v);
+  pinocchio::updateFramePlacements(model, expected);
+
+  pinocchio::Data::Matrix6x jacobian = pinocchio::Data::Matrix6x::Zero(6, model.nv);
+  for (const pinocchio::FrameIndex frame_idx : { model.getFrameId("right_flange"), offset_idx }) {
+    data.oMf[frame_idx].setIdentity();  // stale
+    pinocchio::getFrameJacobian(model, data, frame_idx, pinocchio::LOCAL_WORLD_ALIGNED, jacobian);
+    EXPECT_TRUE(data.oMf[frame_idx].isApprox(expected.oMf[frame_idx], 1e-12)) << model.frames[frame_idx].name;
+  }
 }

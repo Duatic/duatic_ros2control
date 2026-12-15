@@ -84,8 +84,8 @@ controller_interface::CallbackReturn ForceTorqueBroadcaster::on_init()
 controller_interface::CallbackReturn
 ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
-  // the sensors reference params_, which the update below replaces
-  sensors_.clear();  // including their publishers
+  // an error transition skips on_cleanup(); drop the previous sensors with their publishers
+  sensors_.clear();
   // an error transition skips on_cleanup(); drop the publisher a disabled topic_pub_frequency would not replace
   external_torques_pub_realtime_.reset();
   external_torques_pub_.reset();
@@ -150,8 +150,9 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     const auto sensor_params_it = params_->sensors.sensor_names_map.find(sensor_name);
     // the parameter library guarantees a map entry for each sensor name
     assert((sensor_params_it != params_->sensors.sensor_names_map.end()) && "sensor name missing in the sensor map");
-    Sensor& sensor = sensors_.emplace_back(sensor_params_it->second);
-    const std::string& sensor_frame = sensor.params.sensor_frame;
+    const force_torque_broadcaster::Params::Sensors::MapSensorNames& sensor_params = sensor_params_it->second;
+    Sensor& sensor = sensors_.emplace_back();
+    const std::string& sensor_frame = sensor_params.sensor_frame;
     if (!robot_model_.existFrame(sensor_frame)) {
       RCLCPP_ERROR(get_node()->get_logger(),
                    "Sensor frame '%s' of sensor '%s' not found in Pinocchio model. Abort configuration.",
@@ -165,7 +166,7 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     for (unsigned int count = 1; robot_model_.existFrame(virtual_frame); count++) {
       virtual_frame = virtual_frame_base + "_" + std::to_string(count);
     }
-    const std::vector<double>& position = sensor.params.sensor_position;
+    const std::vector<double>& position = sensor_params.sensor_position;
     assert((position.size() == 3) && "the parameter library guarantees a fixed size");
     const pinocchio::SE3 sensor_offset(Eigen::Matrix3d::Identity(),
                                        Eigen::Vector3d(position[0], position[1], position[2]));
@@ -338,18 +339,13 @@ controller_interface::return_type ForceTorqueBroadcaster::update(const rclcpp::T
   }
   update_model();
   estimate_external_torques(period);
-  switch (wrench_problem_) {
-    case WrenchProblem::kOverdetermined:
-      estimate_overdetermined_wrenches();
-      break;
-    case WrenchProblem::kUnderdetermined:
-      estimate_underdetermined_wrenches();
-      break;
-  }
+  estimate_wrenches();
 
   // publish the topics at the requested frequency, but not faster than the update rate
   // compare times only when enabled: times of different clock types throw
   if ((topics_pub_period_ > rclcpp::Duration(0, 0)) && (time >= topics_pub_next_time_)) {
+    // Known Issue: the first publication allocates the messages inside the realtime publishers.
+    // Presizing them is too complex with the current realtime_tools, whose newer API hides them.
     publish_wrenches(time);
     publish_external_torques(time);
     topics_pub_next_time_ = std::max(time, topics_pub_next_time_ + topics_pub_period_);
@@ -400,6 +396,12 @@ bool ForceTorqueBroadcaster::read_states()
                               "State interface '%s' has no value", interface_iter->get_name().c_str());
         return false;
       }
+      // a non-finite sample would persist in the external torque estimation
+      if (!std::isfinite(*value)) {
+        RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), kUpdateLogThrottlePeriodMs,
+                              "State interface '%s' is not finite", interface_iter->get_name().c_str());
+        return false;
+      }
       state = *value;
       interface_iter++;
     }
@@ -413,11 +415,8 @@ void ForceTorqueBroadcaster::update_model()
   // one joint pass: placements, Jacobians, M (upper triangle) and C(q_, v_) v_ + g(q_), among others
   // the unused terms it also computes cost less than a second pass, e.g. crba and nonLinearEffects
   pinocchio::computeAllTerms(robot_model_, robot_data_, q_, v_);
-  pinocchio::updateFramePlacement(robot_model_, robot_data_, reference_frame_idx_);
-  for (const Sensor& sensor : sensors_) {
-    pinocchio::updateFramePlacement(robot_model_, robot_data_, sensor.sensor_frame_idx);
-  }
-  // pinocchio writes only the columns of the supporting joints, the others stay zero from on_configure()
+  // also sets the reference frame placement in oMf (undocumented, tested); pinocchio writes only the columns of the
+  // supporting joints, the others stay zero from on_configure()
   pinocchio::getFrameJacobian(robot_model_, robot_data_, reference_frame_idx_, pinocchio::LOCAL_WORLD_ALIGNED,
                               reference_jacobian_);
 }
@@ -447,6 +446,7 @@ void ForceTorqueBroadcaster::compute_relative_jacobian(const std::size_t sensor_
   const pinocchio::SE3& reference_pose = robot_data_.oMf[reference_frame_idx_];
   const pinocchio::FrameIndex sensor_frame_idx = sensors_[sensor_index].sensor_frame_idx;
   sensor_jacobian_.setZero();  // pinocchio writes only the columns of the supporting joints
+  // also sets the sensor frame placement in oMf (undocumented, tested), read below and by publish_wrenches()
   pinocchio::getFrameJacobian(robot_model_, robot_data_, sensor_frame_idx, pinocchio::LOCAL_WORLD_ALIGNED,
                               sensor_jacobian_);
   const Eigen::Vector3d r = robot_data_.oMf[sensor_frame_idx].translation() - reference_pose.translation();
@@ -470,39 +470,34 @@ void ForceTorqueBroadcaster::assemble_wrench_problem()
     Sensor& sensor = sensors_[i];
     compute_relative_jacobian(i);
 
-    // torque rows scaled to force units by the RMS lever arm, levelled off at sqrt(min_torque_scaling_length2_)
+    // torque rows scaled to force units by the lever arm per revolute joint, a prismatic joint counting as 1 m,
+    // combined in quadrature with the floor sqrt(min_torque_scaling_length2_)
     const Eigen::Index row = 6 * static_cast<Eigen::Index>(i);
     const double linear_norm2 = jacobians_.middleRows<3>(row).squaredNorm();
     sensor.torque_scaling_length = std::sqrt(linear_norm2 * sensor.inverse_angular_norm2 + min_torque_scaling_length2_);
     jacobians_.middleRows<3>(row + 3) *= sensor.torque_scaling_length;
   }
 
-  for (std::size_t c = 0; c < active_joints_.size(); c++) {
-    active_tau_[static_cast<Eigen::Index>(c)] = external_tau_[active_joints_[c]];
+  active_tau_ = external_tau_(active_joints_);
+}
+
+void ForceTorqueBroadcaster::estimate_wrenches()
+{
+  assemble_wrench_problem();
+  solver_matrix_.triangularView<Eigen::Lower>().setZero();
+  switch (wrench_problem_) {
+    case WrenchProblem::kOverdetermined:  // J J^T w = J tau, over the wrenches
+      solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_);
+      wrenches_.noalias() = jacobians_ * active_tau_;
+      solve_damped(wrenches_);
+      break;
+    case WrenchProblem::kUnderdetermined:  // J^T J v = tau, then w = J v, over the joints
+      solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_.transpose());
+      joint_space_solution_ = active_tau_;
+      solve_damped(joint_space_solution_);
+      wrenches_.noalias() = jacobians_ * joint_space_solution_;
+      break;
   }
-}
-
-void ForceTorqueBroadcaster::estimate_overdetermined_wrenches()
-{
-  assemble_wrench_problem();
-  // J J^T w = J tau, over the wrenches
-  solver_matrix_.triangularView<Eigen::Lower>().setZero();
-  solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_);
-  wrenches_.noalias() = jacobians_ * active_tau_;
-  solve_damped(wrenches_);
-  evaluate_residual();
-  unscale_torques();
-}
-
-void ForceTorqueBroadcaster::estimate_underdetermined_wrenches()
-{
-  assemble_wrench_problem();
-  // J^T J v = tau, then w = J v, over the joints
-  solver_matrix_.triangularView<Eigen::Lower>().setZero();
-  solver_matrix_.selfadjointView<Eigen::Lower>().rankUpdate(jacobians_.transpose());
-  joint_space_solution_ = active_tau_;
-  solve_damped(joint_space_solution_);
-  wrenches_.noalias() = jacobians_ * joint_space_solution_;
   evaluate_residual();
   unscale_torques();
 }
