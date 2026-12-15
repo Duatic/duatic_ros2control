@@ -513,10 +513,14 @@ public:
       }
     }
 
+    // Allow derived classes to adjust the serial commands and to enforce a freeze
+    // TODO(aroberti): This is temporary, and should be removed once write() is cleaned up
+    const bool hook_freeze = on_write_pre_serial_to_coupled(period);
+
     // Translated commands to coupled kinematics
     kinematics_translator::map_from_serial_to_coupled(commands_serial_kinematics_, commands_coupled_kinematics_);
 
-    const bool enforced_freeze = freeze_mode_interface_->get_optional<bool>().value() || error_active_;
+    const bool enforced_freeze = freeze_mode_interface_->get_optional<bool>().value() || hook_freeze || error_active_;
     // Stage all commands with the coupled
     for (std::size_t i = 0; i < drives_.size(); i++) {
       auto& drive = drives_[i];
@@ -658,6 +662,19 @@ protected:
   [[no_unique_address]] DynamicModelT dynamic_model_;  // avoid memory overhead in the case of an empty model class
 
   // Internal methods
+
+  /**
+   * @brief (Temporary) Hook of write(): called after the position limiting and before the translation to coupled
+   * kinematics
+   * @param period The period of the write cycle
+   * @return true to enforce a freeze of all drives, as with the freeze mode interface
+   * @note May adjust commands_serial_kinematics_. Real-time safe: runs in every write() cycle
+   */
+  virtual bool on_write_pre_serial_to_coupled([[maybe_unused]] const rclcpp::Duration& period)
+  {
+    return false;
+  }
+
   /**
    * @brief publish the mapping from drive torques to joint torques as read-only parameters of the hardware node, so
    * controllers that plan torques per drive do not need their own copy of it
