@@ -101,10 +101,10 @@ public:
       state_interfaces.insert(state_interfaces.end(), drive_state_interfaces.begin(), drive_state_interfaces.end());
     }
 
-    // Append exported command interfaces from plugins
-    for (auto& description : plugins_.state_descriptions()) {
-      state_interfaces.emplace_back(std::move(description));
-    }
+    // // Append exported command interfaces from plugins
+    // for (auto& description : plugins_.state_descriptions()) {
+    //   state_interfaces.emplace_back(std::move(description));
+    // }
 
     // More interesting is now the internal state data mapping
     for (std::size_t i = 0; i < drives_.size(); i++) {
@@ -150,10 +150,10 @@ public:
     command_interfaces.emplace_back(
         create_interface_description<bool>(this->get_hardware_info().name, "freeze_mode", false));
 
-    // Append exported command interfaces from plugins
-    for (auto& description : plugins_.command_descriptions()) {
-      command_interfaces.emplace_back(std::move(description));
-    }
+    // // Append exported command interfaces from plugins
+    // for (auto& description : plugins_.command_descriptions()) {
+    //   command_interfaces.emplace_back(std::move(description));
+    // }
 
     for (std::size_t i = 0; i < drives_.size(); i++) {
       auto& drive = drives_[i];
@@ -395,9 +395,9 @@ public:
     plugin_data_.add("brake_released", std::as_const(plugin_brake_released_));
     plugin_data_.add("freeze", plugin_freeze_);
     const bool has_node = this->get_node() != nullptr;
-    if (!plugins_.on_init(has_node ? this->get_clock() : std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME))) {
-      return hardware_interface::CallbackReturn::FAILURE;
-    }
+    // if (!plugins_.on_init(has_node ? this->get_clock() : std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME))) {
+    //   return hardware_interface::CallbackReturn::FAILURE;
+    // }
 
     RCLCPP_INFO_STREAM(logger_, "Done setting up drives");
     return hardware_interface::CallbackReturn::SUCCESS;
@@ -418,10 +418,10 @@ public:
     // And obtain the handle for the freeze mode interface
     freeze_mode_interface_ = get_command_interface_handle(get_hardware_info().name + "/freeze_mode");
 
-    if (!plugins_.on_configure(previous_state)) {
-      RCLCPP_FATAL(logger_, "Failed to configure a hardware plugin");
-      return hardware_interface::CallbackReturn::FAILURE;
-    }
+    // if (!plugins_.on_configure(previous_state)) {
+    //   RCLCPP_FATAL(logger_, "Failed to configure a hardware plugin");
+    //   return hardware_interface::CallbackReturn::FAILURE;
+    // }
 
     state_interface_mapping_ = create_state_interface_mapping(state_interface_pre_mapping_, *this);
     command_interface_mapping_ = create_command_interface_mapping(command_interface_pre_mapping_, *this);
@@ -466,12 +466,12 @@ public:
       // TODO(firesurfer) - do the same for the velocity, acceleration and torque fields ?
     }
 
-    // Plugins
-    update_plugin_data();
-    if (!plugins_.on_activate(previous_state)) {
-      RCLCPP_FATAL(logger_, "Failed to activate a hardware plugin. Aborting startup!");
-      return hardware_interface::CallbackReturn::FAILURE;
-    }
+    // // Plugins
+    // update_plugin_data();
+    // if (!plugins_.on_activate(previous_state)) {
+    //   RCLCPP_FATAL(logger_, "Failed to activate a hardware plugin. Aborting startup!");
+    //   return hardware_interface::CallbackReturn::FAILURE;
+    // }
 
     return hardware_interface::CallbackReturn::SUCCESS;
   }
@@ -490,10 +490,10 @@ public:
       }
     }
     // Plugins
-    if (!plugins_.on_deactivate(previous_state)) {
-      RCLCPP_FATAL(logger_, "Failed to deactivate a hardware plugin");
-      return hardware_interface::CallbackReturn::FAILURE;
-    }
+    // if (!plugins_.on_deactivate(previous_state)) {
+    //   RCLCPP_FATAL(logger_, "Failed to deactivate a hardware plugin");
+    //   return hardware_interface::CallbackReturn::FAILURE;
+    // }
     return hardware_interface::CallbackReturn::SUCCESS;
   }
 
@@ -541,10 +541,10 @@ public:
     // Perform the update of the exposed state interface
     update_state_interfaces(state_interface_mapping_, *this);
 
-    // Plugins
-    if (plugins_.read(time, period) == hardware_interface::return_type::ERROR) {
-      error_active_ = true;
-    }
+    // // Plugins
+    // if (plugins_.read(time, period) == hardware_interface::return_type::ERROR) {
+    //   error_active_ = true;
+    // }
 
     return hardware_interface::return_type::OK;
   }
@@ -566,12 +566,12 @@ public:
       }
     }
 
-    // Plugins, with the modes and brake targets of this cycle
-    update_plugin_data();
-    plugin_freeze_ = false;
-    if (plugins_.write(time, period) == hardware_interface::return_type::ERROR) {
-      error_active_ = true;
-    }
+    // // Plugins, with the modes and brake targets of this cycle
+    // update_plugin_data();
+    // plugin_freeze_ = false;
+    // if (plugins_.write(time, period) == hardware_interface::return_type::ERROR) {
+    //   error_active_ = true;
+    // }
 
     // Translated commands to coupled kinematics
     kinematics_translator::map_from_serial_to_coupled(commands_serial_kinematics_, commands_coupled_kinematics_);
