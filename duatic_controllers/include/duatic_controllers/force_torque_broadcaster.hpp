@@ -205,8 +205,8 @@ private:
    */
   bool read_states();
 
-  /// @brief Runs the joint pass of the dynamics for q_ and v_, then reference_jacobian_ and the reference frame
-  /// placement.
+  /// @brief Computes M, C v + g, the joint placements and Jacobians for q_ and v_, then reference_jacobian_ and the
+  /// reference frame placement.
   void update_model();
 
   /**

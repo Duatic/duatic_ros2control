@@ -39,7 +39,10 @@
 
 #include <Eigen/Core>  // NOLINT(build/include_order)
 #include <pinocchio/algorithm/compute-all-terms.hpp>
+#include <pinocchio/algorithm/crba.hpp>
 #include <pinocchio/algorithm/frames.hpp>
+#include <pinocchio/algorithm/joint-configuration.hpp>
+#include <pinocchio/algorithm/model.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
 #include <pinocchio/parsers/urdf.hpp>
 #include <duatic_controller_msgs/msg/measured_torques.hpp>
@@ -1065,15 +1068,64 @@ TEST(PinocchioFrameJacobian, SetsTheFramePlacement)
   pinocchio::Data data(model);
   pinocchio::Data expected(model);
   const Eigen::VectorXd q = Eigen::Vector3d(0.3, -0.7, 1.1);
-  const Eigen::VectorXd v = Eigen::VectorXd::Zero(model.nv);
-  pinocchio::computeAllTerms(model, data, q, v);
-  pinocchio::computeAllTerms(model, expected, q, v);
-  pinocchio::updateFramePlacements(model, expected);
+  pinocchio::crba(model, data, q, pinocchio::Convention::WORLD);
+  pinocchio::framesForwardKinematics(model, expected, q);
 
   pinocchio::Data::Matrix6x jacobian = pinocchio::Data::Matrix6x::Zero(6, model.nv);
   for (const pinocchio::FrameIndex frame_idx : { model.getFrameId("right_flange"), offset_idx }) {
     data.oMf[frame_idx].setIdentity();  // stale
     pinocchio::getFrameJacobian(model, data, frame_idx, pinocchio::LOCAL_WORLD_ALIGNED, jacobian);
     EXPECT_TRUE(data.oMf[frame_idx].isApprox(expected.oMf[frame_idx], 1e-12)) << model.frames[frame_idx].name;
+  }
+}
+
+// the broadcaster takes M, C v + g and the Jacobians from crba in WORLD convention and nonLinearEffects
+TEST(PinocchioCrbaWorld, MatchesComputeAllTerms)
+{
+  pinocchio::Model model;
+  pinocchio::urdf::buildModelFromXML(kUrdf, model);
+  pinocchio::Data data(model);
+  pinocchio::Data expected(model);
+  const Eigen::VectorXd q = Eigen::Vector3d(0.3, -0.7, 1.1);
+  const Eigen::VectorXd v = Eigen::Vector3d(0.9, -1.3, 0.4);
+  pinocchio::crba(model, data, q, pinocchio::Convention::WORLD);
+  pinocchio::nonLinearEffects(model, data, q, v);
+  pinocchio::computeAllTerms(model, expected, q, v);
+
+  EXPECT_TRUE(data.M.triangularView<Eigen::Upper>().toDenseMatrix().isApprox(
+      expected.M.triangularView<Eigen::Upper>().toDenseMatrix(), 1e-12));
+  EXPECT_TRUE(data.nle.isApprox(expected.nle, 1e-12));
+  pinocchio::Data::Matrix6x jacobian = pinocchio::Data::Matrix6x::Zero(6, model.nv);
+  pinocchio::Data::Matrix6x expected_jacobian = pinocchio::Data::Matrix6x::Zero(6, model.nv);
+  for (const std::string frame : { "left_flange", "right_flange" }) {
+    const pinocchio::FrameIndex frame_idx = model.getFrameId(frame);
+    pinocchio::getFrameJacobian(model, data, frame_idx, pinocchio::LOCAL_WORLD_ALIGNED, jacobian);
+    pinocchio::getFrameJacobian(model, expected, frame_idx, pinocchio::LOCAL_WORLD_ALIGNED, expected_jacobian);
+    EXPECT_TRUE(jacobian.isApprox(expected_jacobian, 1e-12)) << frame;
+  }
+}
+
+// the broadcaster looks up its frames by name in the reduced model and expects its joints in the original order
+TEST(PinocchioReducedModel, KeepsTheFramesAndTheJointOrder)
+{
+  pinocchio::Model full_model;
+  pinocchio::urdf::buildModelFromXML(urdf_with_wheel(), full_model);
+  const pinocchio::JointIndex locked_idx = full_model.getJointId("left_joint");
+  const pinocchio::Model model = pinocchio::buildReducedModel(
+      full_model, { locked_idx, full_model.getJointId("wheel_joint") }, pinocchio::neutral(full_model));
+  EXPECT_EQ(model.names, (std::vector<std::string>{ "universe", "torso_joint", "right_joint" }));
+
+  // the same configuration of both models, the locked joints at their neutral position
+  Eigen::VectorXd full_q = pinocchio::neutral(full_model);
+  full_q[full_model.joints[full_model.getJointId("torso_joint")].idx_q()] = 0.3;
+  full_q[full_model.joints[full_model.getJointId("right_joint")].idx_q()] = -0.7;
+  pinocchio::Data full_data(full_model);
+  pinocchio::framesForwardKinematics(full_model, full_data, full_q);
+  pinocchio::Data data(model);
+  pinocchio::framesForwardKinematics(model, data, Eigen::Vector2d(0.3, -0.7));
+  for (pinocchio::FrameIndex f = 0; f < static_cast<pinocchio::FrameIndex>(full_model.nframes); f++) {
+    const std::string& name = full_model.frames[f].name;
+    ASSERT_TRUE(model.existFrame(name)) << name;
+    EXPECT_TRUE(data.oMf[model.getFrameId(name)].isApprox(full_data.oMf[f], 1e-12)) << name;
   }
 }

@@ -33,9 +33,10 @@
 
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
 #include <pinocchio/algorithm/check-data.hpp>
-#include <pinocchio/algorithm/compute-all-terms.hpp>
+#include <pinocchio/algorithm/crba.hpp>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/model.hpp>
+#include <pinocchio/algorithm/rnea.hpp>
 #include <pinocchio/parsers/urdf.hpp>
 #include <duatic_controllers/ros2_control_compat.hpp>
 
@@ -448,9 +449,10 @@ bool ForceTorqueBroadcaster::read_states()
 
 void ForceTorqueBroadcaster::update_model()
 {
-  // one joint pass: placements, Jacobians, M (upper triangle) and C(q_, v_) v_ + g(q_), among others
-  // the unused terms it also computes cost less than a second pass, e.g. crba and nonLinearEffects
-  pinocchio::computeAllTerms(robot_model_, robot_data_, q_, v_);
+  // M (upper triangle); the WORLD convention also sets the joint placements and Jacobians the frame Jacobians read
+  pinocchio::crba(robot_model_, robot_data_, q_, pinocchio::Convention::WORLD);
+  // C(q_, v_) v_ + g(q_)
+  pinocchio::nonLinearEffects(robot_model_, robot_data_, q_, v_);
   // also sets the reference frame placement in oMf (undocumented, tested); pinocchio writes only the columns of the
   // supporting joints, the others stay zero from on_configure()
   pinocchio::getFrameJacobian(robot_model_, robot_data_, reference_frame_idx_, pinocchio::LOCAL_WORLD_ALIGNED,
