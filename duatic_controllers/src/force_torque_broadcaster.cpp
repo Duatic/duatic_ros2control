@@ -35,6 +35,7 @@
 #include <pinocchio/algorithm/check-data.hpp>
 #include <pinocchio/algorithm/compute-all-terms.hpp>
 #include <pinocchio/algorithm/frames.hpp>
+#include <pinocchio/algorithm/model.hpp>
 #include <pinocchio/parsers/urdf.hpp>
 #include <duatic_controllers/ros2_control_compat.hpp>
 
@@ -102,19 +103,99 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
   }
 
   RCLCPP_INFO(get_node()->get_logger(), "Load robot model from description");
-  robot_model_ = pinocchio::Model();  // the parser appends to a non-empty model
+  pinocchio::Model full_model;
   try {
-    pinocchio::urdf::buildModelFromXML(get_robot_description(), robot_model_);
+    pinocchio::urdf::buildModelFromXML(get_robot_description(), full_model);
   } catch (const std::exception& e) {
     RCLCPP_ERROR_STREAM(get_node()->get_logger(), "Failed to build the robot model: " << e.what());
     return controller_interface::CallbackReturn::ERROR;
   }
 
+  const std::string& reference_frame = params_->reference_frame;
+  if (!full_model.existFrame(reference_frame)) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Reference frame '%s' not found in Pinocchio model. Abort configuration.",
+                 reference_frame.c_str());
+    return controller_interface::CallbackReturn::FAILURE;
+  }
+
+  // mark the joints on the sensor chains: the ancestors of the sensor and the reference frame, without their common
+  // part towards the root
+  std::vector<bool> chain_joints(static_cast<std::size_t>(full_model.njoints), false);  // by full model joint id
+  // keep the subtrees of the topmost chain joints, so each kept joint carries all its bodies and its external torque is
+  // exact; the others move no chain, e.g. the wheels of a mobile base, and get locked
+  std::vector<bool> kept_joints(static_cast<std::size_t>(full_model.njoints), false);  // by full model joint id
+  // the joints moving a frame, from its parent joint up to, but excluding, the root
+  const auto ancestor_joints = [&full_model](const std::string& frame) {
+    std::vector<pinocchio::JointIndex> joints;
+    for (pinocchio::JointIndex j = full_model.frames[full_model.getFrameId(frame)].parentJoint; j != 0;
+         j = full_model.parents[j]) {
+      joints.push_back(j);
+    }
+    return joints;
+  };
+  const std::vector<pinocchio::JointIndex> reference_joints = ancestor_joints(reference_frame);
+  for (const std::string& sensor_name : params_->sensor_names) {
+    const auto sensor_params_it = params_->sensors.sensor_names_map.find(sensor_name);
+    // the parameter library guarantees a map entry for each sensor name
+    assert((sensor_params_it != params_->sensors.sensor_names_map.end()) && "sensor name missing in the sensor map");
+    const std::string& sensor_frame = sensor_params_it->second.sensor_frame;
+    if (!full_model.existFrame(sensor_frame)) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "Sensor frame '%s' of sensor '%s' not found in Pinocchio model. Abort configuration.",
+                   sensor_frame.c_str(), sensor_name.c_str());
+      return controller_interface::CallbackReturn::FAILURE;
+    }
+
+    // the virtual sensor frame added below shares the parent joint of sensor_frame
+    std::vector<pinocchio::JointIndex> sensor_chain = ancestor_joints(sensor_frame);
+    std::vector<pinocchio::JointIndex> reference_chain = reference_joints;
+    while (!sensor_chain.empty() && !reference_chain.empty() && (sensor_chain.back() == reference_chain.back())) {
+      sensor_chain.pop_back();
+      reference_chain.pop_back();
+    }
+    if (sensor_chain.empty() && reference_chain.empty()) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "No joint between reference_frame '%s' and sensor_frame '%s' of sensor '%s'. Abort configuration.",
+                   reference_frame.c_str(), sensor_frame.c_str(), sensor_name.c_str());
+      return controller_interface::CallbackReturn::FAILURE;
+    }
+
+    RCLCPP_INFO(get_node()->get_logger(),
+                "Sensor '%s' chain between reference_frame '%s' and sensor_frame '%s':", sensor_name.c_str(),
+                reference_frame.c_str(), sensor_frame.c_str());
+    for (const std::vector<pinocchio::JointIndex>* chain : { &sensor_chain, &reference_chain }) {
+      if (!chain->empty()) {
+        // all joints of a chain share its topmost joint; supports[j] runs from the universe joint 0 down to j
+        for (const pinocchio::JointIndex k : full_model.subtrees[full_model.supports[chain->back()][1]]) {
+          kept_joints[k] = true;
+        }
+      }
+      for (const pinocchio::JointIndex j : *chain) {
+        chain_joints[j] = true;
+        RCLCPP_INFO(get_node()->get_logger(), " - %s", full_model.names[j].c_str());
+      }
+    }
+  }
+
+  std::vector<pinocchio::JointIndex> locked_joints;
+  for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(full_model.njoints); j++) {
+    if (!kept_joints[j]) {
+      locked_joints.push_back(j);
+    }
+  }
+  RCLCPP_INFO(get_node()->get_logger(), "%s",
+              locked_joints.empty() ? "No locked joints" : "Locked joints, at their neutral position:");
+  for (const pinocchio::JointIndex j : locked_joints) {
+    RCLCPP_INFO(get_node()->get_logger(), " - %s", full_model.names[j].c_str());
+  }
+  robot_model_ = pinocchio::buildReducedModel(full_model, locked_joints, pinocchio::neutral(full_model));
+
   // read_states() reads one position, velocity and torque per joint into q_, v_ and tau_, which requires 1-DOF joints
   for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
     if ((robot_model_.joints[j].nq() != 1) || (robot_model_.joints[j].nv() != 1)) {
       RCLCPP_ERROR(get_node()->get_logger(),
-                   "Joint '%s' is not a 1-DOF joint with a single position and velocity. Abort configuration.",
+                   "Joint '%s' is not a 1-DOF joint with a single position and velocity. Convert it in the robot "
+                   "description, e.g. a continuous into a revolute joint. Abort configuration.",
                    robot_model_.names[j].c_str());
       return controller_interface::CallbackReturn::FAILURE;
     }
@@ -125,40 +206,17 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
   assert((robot_model_.nq == robot_model_.nv) && (robot_model_.nv == robot_model_.njoints - 1) &&
          "all joints are 1-DOF, so nq, nv and njoints-1 must all agree");
 
-  const std::string& reference_frame = params_->reference_frame;
-  if (!robot_model_.existFrame(reference_frame)) {
-    RCLCPP_ERROR(get_node()->get_logger(), "Reference frame '%s' not found in Pinocchio model. Abort configuration.",
-                 reference_frame.c_str());
-    return controller_interface::CallbackReturn::FAILURE;
-  }
+  assert(robot_model_.existFrame(reference_frame) && "buildReducedModel must preserve frame names");
   reference_frame_idx_ = robot_model_.getFrameId(reference_frame);
 
-  // create the sensors, in sensor_names order, and mark the joints on their chains: the ancestors of the sensor and
-  // the reference frame, without their common part towards the root
-  std::vector<bool> chain_joints(static_cast<std::size_t>(robot_model_.njoints), false);  // by joint id
-  // the joints moving a frame, from its parent joint up to, but excluding, the root
-  const auto ancestor_joints = [this](const pinocchio::FrameIndex frame_idx) {
-    std::vector<pinocchio::JointIndex> joints;
-    for (pinocchio::JointIndex j = robot_model_.frames[frame_idx].parentJoint; j != 0; j = robot_model_.parents[j]) {
-      joints.push_back(j);
-    }
-    return joints;
-  };
-  const std::vector<pinocchio::JointIndex> reference_joints = ancestor_joints(reference_frame_idx_);
+  // create the sensors, in sensor_names order
   sensors_.reserve(params_->sensor_names.size());
   for (const std::string& sensor_name : params_->sensor_names) {
-    const auto sensor_params_it = params_->sensors.sensor_names_map.find(sensor_name);
-    // the parameter library guarantees a map entry for each sensor name
-    assert((sensor_params_it != params_->sensors.sensor_names_map.end()) && "sensor name missing in the sensor map");
-    const force_torque_broadcaster::Params::Sensors::MapSensorNames& sensor_params = sensor_params_it->second;
+    const force_torque_broadcaster::Params::Sensors::MapSensorNames& sensor_params =
+        params_->sensors.sensor_names_map.find(sensor_name)->second;
     Sensor& sensor = sensors_.emplace_back();
     const std::string& sensor_frame = sensor_params.sensor_frame;
-    if (!robot_model_.existFrame(sensor_frame)) {
-      RCLCPP_ERROR(get_node()->get_logger(),
-                   "Sensor frame '%s' of sensor '%s' not found in Pinocchio model. Abort configuration.",
-                   sensor_frame.c_str(), sensor_name.c_str());
-      return controller_interface::CallbackReturn::FAILURE;
-    }
+    assert(robot_model_.existFrame(sensor_frame) && "buildReducedModel must preserve frame names");
 
     // the virtual sensor frame, attached to sensor_frame at the sensor_position offset
     const std::string virtual_frame_base = std::string(get_node()->get_name()) + "/" + sensor_name;
@@ -175,38 +233,16 @@ ForceTorqueBroadcaster::on_configure([[maybe_unused]] const rclcpp_lifecycle::St
     sensor.sensor_frame_idx =
         robot_model_.addFrame(pinocchio::Frame(virtual_frame, parent_frame.parentJoint, parent_frame_idx,
                                                parent_frame.placement * sensor_offset, pinocchio::OP_FRAME));
-
-    std::vector<pinocchio::JointIndex> sensor_chain = ancestor_joints(sensor.sensor_frame_idx);
-    std::vector<pinocchio::JointIndex> reference_chain = reference_joints;
-    while (!sensor_chain.empty() && !reference_chain.empty() && (sensor_chain.back() == reference_chain.back())) {
-      sensor_chain.pop_back();
-      reference_chain.pop_back();
-    }
-    if (sensor_chain.empty() && reference_chain.empty()) {
-      RCLCPP_ERROR(get_node()->get_logger(),
-                   "No joint between reference_frame '%s' and sensor_frame '%s' of sensor '%s'. Abort configuration.",
-                   reference_frame.c_str(), sensor_frame.c_str(), sensor_name.c_str());
-      return controller_interface::CallbackReturn::FAILURE;
-    }
-
-    RCLCPP_INFO(get_node()->get_logger(),
-                "Sensor '%s' at frame '%s', chain between reference_frame '%s' and sensor_frame '%s':",
-                sensor_name.c_str(), virtual_frame.c_str(), reference_frame.c_str(), sensor_frame.c_str());
-    for (const std::vector<pinocchio::JointIndex>* chain : { &sensor_chain, &reference_chain }) {
-      for (const pinocchio::JointIndex j : *chain) {
-        chain_joints[j] = true;
-        RCLCPP_INFO(get_node()->get_logger(), " - %s", robot_model_.names[j].c_str());
-      }
-    }
+    RCLCPP_INFO(get_node()->get_logger(), "Sensor '%s' at frame '%s'", sensor_name.c_str(), virtual_frame.c_str());
   }
 
-  // only the joints on a sensor chain take part in the wrench estimation
+  // only the joints on a sensor chain take part in the wrench estimation; the reduced model keeps the joint order
   active_joints_.clear();
   RCLCPP_INFO(get_node()->get_logger(), "Active joints of the wrench estimation:");
-  for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(robot_model_.njoints); j++) {
+  for (pinocchio::JointIndex j = 1; j < static_cast<pinocchio::JointIndex>(full_model.njoints); j++) {
     if (chain_joints[j]) {
-      active_joints_.push_back(robot_model_.joints[j].idx_v());
-      RCLCPP_INFO(get_node()->get_logger(), " - %s", robot_model_.names[j].c_str());
+      active_joints_.push_back(robot_model_.joints[robot_model_.getJointId(full_model.names[j])].idx_v());
+      RCLCPP_INFO(get_node()->get_logger(), " - %s", full_model.names[j].c_str());
     }
   }
 

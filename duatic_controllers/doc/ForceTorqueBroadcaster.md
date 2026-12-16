@@ -9,7 +9,7 @@ One instance estimates any number of sensors at once, all reacting against a com
 You may activate this controller on startup.
 2. Configure the controller -> You shall now see a `/<controller_name>/<sensor_name>/wrench` topic per sensor
 
-The controller reads the `position`, `velocity` and `effort` state interfaces of all robot joints and commands nothing.
+The controller reads the `position`, `velocity` and `effort` state interfaces of the unlocked robot joints and commands nothing.
 It can run in parallel to all other controllers.
 
 ### Configuration examples
@@ -66,7 +66,7 @@ Activate the controller and subscribe to the following topics:
 | ----- | ---- | ------- |
 | `/<prefix>/<sensor_name>/wrench` | `geometry_msgs/WrenchStamped` | Wrench applied from outside, torque about the sensor point, in `reference_frame` axes |
 | `/<prefix>/<sensor_name>/position` | `geometry_msgs/PointStamped` | Sensor point in `reference_frame` |
-| `/<prefix>/external_torques` | `duatic_controller_msgs/MeasuredTorques` | Joint torques applied from outside, of all joints |
+| `/<prefix>/external_torques` | `duatic_controller_msgs/MeasuredTorques` | Joint torques applied from outside, of the unlocked joints |
 
 `<prefix>` is `topic_prefix`, or the controller name if empty.
 
@@ -111,7 +111,8 @@ Activate the controller and subscribe to the following topics:
 * With `enable_introspection`, `wrench_residual_norm` indicates the quality of the estimate.
   It is the norm of the joint torques the estimated wrenches do not explain.
 * The quality of the estimate depends on the accuracy of the torque readings and especially of the URDF (masses, centres of mass, inertias).
-* All joints must be 1-DoF joints with a single position, e.g. no continuous joints.
+* Joints which neither move a sensor chain nor are carried by a joint which does are locked, e.g. mobile base wheels.
+  All other joints must be 1-DoF joints with a single position, e.g. continuous joints converted to revolute ones.
 
 ## References
 

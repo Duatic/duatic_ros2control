@@ -71,7 +71,7 @@ public:
 
   /**
    * @copydoc controller_interface::ControllerInterfaceBase::state_interface_configuration
-   * @note Position, then velocity, then effort interfaces of all model joints, each in model order.
+   * @note Position, then velocity, then effort interfaces of all unlocked joints, each in model order.
    */
   controller_interface::InterfaceConfiguration state_interface_configuration() const override;
 
@@ -86,8 +86,9 @@ public:
 
   /**
    * @copydoc rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::on_configure
-   * @note Fails if the robot description cannot be loaded, a frame is unknown, a sensor has no joint to the
-   *       reference frame, or a joint is not 1-DOF with a single position, e.g. a continuous joint.
+   * @note Locks the joints which neither move a sensor chain nor are carried by a joint which does.
+   *       Fails if the robot description cannot be loaded, a frame is unknown, a sensor has no joint to the
+   *       reference frame, or an unlocked joint is not 1-DOF with a single position, e.g. a continuous joint.
    */
   controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State& previous_state) override;
 
@@ -166,7 +167,7 @@ private:
   Eigen::VectorXd previous_torque_balance_;  // C v + g - tau_ of the previous update, sign flipped to outside
   Eigen::VectorXd velocity_change_;          // v_ - previous_v_, workspace
   Eigen::VectorXd inertial_tau_;  // (M + previous M)(v_ - previous_v_), twice the inertial impulse, workspace
-  Eigen::VectorXd external_tau_;  // torques applied from outside, all joints
+  Eigen::VectorXd external_tau_;  // torques applied from outside, all unlocked joints
 
   // topic publication timing
   rclcpp::Duration topics_pub_period_{ 0, 0 };               // zero if disabled

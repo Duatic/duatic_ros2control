@@ -324,6 +324,19 @@ std::vector<rclcpp::Parameter> sensor_parameters(const std::string& reference_fr
   }
   return parameters;
 }
+
+/// @brief Returns kUrdf with a continuous wheel on base_link, which moves no sensor chain, unlike right_joint.
+std::string urdf_with_wheel()
+{
+  std::string urdf = kUrdf;
+  urdf.replace(urdf.find("</robot>"), std::string("</robot>").size(), R"(
+  <link name="wheel">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
+  </link>
+  <joint name="wheel_joint" type="continuous"><parent link="base_link"/><child link="wheel"/><axis xyz="0 0 1"/></joint>
+</robot>)");
+  return urdf;
+}
 }  // namespace
 
 TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsVelocitiesAndEffortsOfAllModelJoints)
@@ -334,6 +347,17 @@ TEST_F(ForceTorqueBroadcasterConfigureTest, ClaimsPositionsVelocitiesAndEffortsO
   const controller_interface::InterfaceConfiguration config = controller_.state_interface_configuration();
   EXPECT_EQ(config.type, controller_interface::interface_configuration_type::INDIVIDUAL);
   EXPECT_EQ(config.names,
+            (std::vector<std::string>{ "torso_joint/position", "left_joint/position", "right_joint/position",
+                                       "torso_joint/velocity", "left_joint/velocity", "right_joint/velocity",
+                                       "torso_joint/effort", "left_joint/effort", "right_joint/effort" }));
+}
+
+TEST_F(ForceTorqueBroadcasterConfigureTest, LocksJointsOutsideTheSubtreesOfTheSensorChains)
+{
+  init(sensor_parameters("base_link", { "left_flange" }), urdf_with_wheel());
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  EXPECT_EQ(controller_.state_interface_configuration().names,
             (std::vector<std::string>{ "torso_joint/position", "left_joint/position", "right_joint/position",
                                        "torso_joint/velocity", "left_joint/velocity", "right_joint/velocity",
                                        "torso_joint/effort", "left_joint/effort", "right_joint/effort" }));
@@ -572,6 +596,21 @@ TEST_F(ForceTorqueBroadcasterPublishTest, PublishesExternalTorques)
   EXPECT_NEAR(msg->torques[0], -1.0, 1e-9);
   EXPECT_NEAR(msg->torques[1], -2.0 - 1.0 * 9.81 * 0.1, 1e-9);
   EXPECT_NEAR(msg->torques[2], -3.0, 1e-9);
+}
+
+TEST_F(ForceTorqueBroadcasterPublishTest, PublishesAndIntrospectsOnlyTheUnlockedJoints)
+{
+  activate_with_introspection(sensor_parameters("base_link", { "left_flange" }), urdf_with_wheel());
+
+  const std::optional<duatic_controller_msgs::msg::MeasuredTorques> msg =
+      receive<duatic_controller_msgs::msg::MeasuredTorques>("/ftb/external_torques");
+  ASSERT_TRUE(msg);
+  EXPECT_EQ(msg->joints, (std::vector<std::string>{ "torso_joint", "left_joint", "right_joint" }));
+  EXPECT_EQ(msg->torques.size(), 3u);
+  for (const std::string name : { "q_", "external_tau_" }) {
+    EXPECT_TRUE(introspected(name + "right_joint")) << name;
+    EXPECT_FALSE(introspected(name + "wheel_joint")) << name;
+  }
 }
 
 TEST_F(ForceTorqueBroadcasterPublishTest, RunsWithIntrospectionAcrossReconfiguration)
