@@ -1,19 +1,76 @@
 force_torque_broadcaster:
-  joints:
+  topic_prefix:
+    type: string
+    default_value: ""
+    description: "Prefix to all topics. If empty, the controller name is used."
+  sensor_position_suffix:
+    type: string
+    default_value: "position"
+    description: "Suffix of the topics publishing the sensor points in reference_frame."
+    validation:
+      not_empty<>: []
+  sensor_wrench_suffix:
+    type: string
+    default_value: "wrench"
+    description: "Suffix of the topics publishing the wrenches applied from outside at the sensor point, in reference_frame axes."
+    validation:
+      not_empty<>: []
+  external_torques_suffix:
+    type: string
+    default_value: "external_torques"
+    description: "Suffix of the topic publishing the joint torques applied from outside."
+    validation:
+      not_empty<>: []
+  topic_pub_frequency:
+    type: double
+    default_value: 100.0
+    description: "Frequency [Hz] of the topic publications, 0 creates no topics."
+    validation:
+      bounds<>: [0.0, 1000.0]
+
+  reference_frame:
+    type: string
+    default_value: "base_link"
+    description: "Frame all sensor wrenches react against and are expressed in."
+    validation:
+      not_empty<>: []
+  sensor_names:
     type: string_array
     default_value: []
-    description: "Names of joints used by the controller"
+    description: "Names of the virtual sensors, used in the topic names."
     validation:
-      unique<>: null
-  endeffector_frame:
-    type: string
-    default_value: "/flange"
-    description: "Name of the virtual endeffector frame"
-  lambda_regularization:
+      unique<>: []
+      not_empty<>: []
+  sensors:
+    __map_sensor_names:
+      sensor_frame:
+        type: string
+        default_value: ""
+        description: "Frame the virtual sensor is attached to."
+        validation:
+          not_empty<>: []
+      sensor_position:
+        type: double_array
+        default_value: [0.0, 0.0, 0.0]
+        description: "Sensor position in sensor_frame in x, y, z [m]."
+        validation:
+          fixed_size<>: [3]
+
+  min_lever_arm:
     type: double
-    default_value:  0.0001
-    description: "Regularization parameter for solving for the wrench"
-  use_svd_solver:
+    default_value: 0.001
+    description: "Lever arm [m] below which wrench directions fade out, about the joint torque noise per expected force."
+    validation:
+      gt<>: [0.0]
+
+  external_torque_bandwidth:
+    type: double
+    default_value: 20.0
+    description: "Bandwidth [Hz] of the external joint torque estimation, a first-order low-pass."
+    validation:
+      gt<>: [0.0]
+
+  enable_introspection:
     type: bool
     default_value: false
-    description: "Use the SVD solver strategy for the wrech instead of the  DLS approach"
+    description: "If true, enables ros2_control introspection of the joint positions, external torques and wrench residual."

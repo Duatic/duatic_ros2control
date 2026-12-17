@@ -109,11 +109,12 @@ pluginlib_export_plugin_description_file(controller_interface controller_interfa
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_ros REQUIRED)
-  ament_add_gtest(test_force_torque_broadcaster
+  ament_add_ros_isolated_gtest(test_force_torque_broadcaster
     test/test_force_torque_broadcaster.cpp
   )
   target_link_libraries(test_force_torque_broadcaster
     ${PROJECT_NAME}
+    lifecycle_msgs::lifecycle_msgs
   )
 
   ament_add_ros_isolated_gtest(test_controller_activation

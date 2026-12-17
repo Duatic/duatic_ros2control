@@ -204,7 +204,8 @@ std::vector<ControllerCase> controller_cases()
     make_case<duatic::controllers::PIDTuner>("duadrive_pid_tuner", { { "joints", kJoints } }),
     make_case<duatic::controllers::StatusBroadcaster>("duadrive_status_broadcaster", { { "joints", kJoints } }),
     make_case<duatic::controllers::ForceTorqueBroadcaster>(
-        "force_torque_broadcaster", { { "joints", kJoints }, { "endeffector_frame", "flange" } }),
+        "force_torque_broadcaster",
+        { { "sensor_names", std::vector<std::string>{ "tool" } }, { "sensors.tool.sensor_frame", "flange" } }),
     make_case<duatic::controllers::FreeDriveController>("freedrive_controller", { { "joints", kJoints } }),
     make_case<duatic::controllers::FreezeController>("freeze_controller",
                                                      { { "names", std::vector<std::string>{ "arm" } } }),
