@@ -5,11 +5,16 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <typeindex>
@@ -337,6 +342,231 @@ TEST_F(GravityCompensationRestartTest, PublishesOneTorquePerJointAfterRestart)
 
   ASSERT_TRUE(status.has_value()) << "no status message received";
   EXPECT_EQ(status->commanded_torque.size(), kJoints.size());
+}
+
+class FreeDriveControllerTest : public testing::Test
+{
+protected:
+  static void SetUpTestSuite()
+  /// Start the ROS context shared by the tests of this suite.
+  {
+    rclcpp::init(0, nullptr);
+  }
+
+  static void TearDownTestSuite()
+  /// Stop the ROS context shared by the tests of this suite.
+  {
+    rclcpp::shutdown();
+  }
+
+  void TearDown() override
+  /// Return the loaned interfaces before the storage backing them goes away.
+  {
+    controller_.release_interfaces();
+  }
+
+  std::uint8_t configure(const std::vector<std::string>& joints, const std::string& joint2_type = "revolute")
+  /// Initialize and configure the controller, returns the resulting lifecycle state.
+  {
+    std::string urdf = kUrdf;
+    const std::string joint2 = R"(<joint name="joint2" type=")";
+    urdf.replace(urdf.find(joint2) + joint2.size(), std::string("revolute").size(), joint2_type);
+
+    controller_interface::ControllerInterfaceParams params;
+    params.controller_name = "freedrive_controller";
+    params.robot_description = urdf;
+    params.update_rate = kUpdateRate;
+    params.controller_manager_update_rate = kUpdateRate;
+    params.node_options = controller_.define_custom_node_options().parameter_overrides(
+        std::vector<rclcpp::Parameter>{ { "joints", joints } });
+    EXPECT_EQ(controller_.init(params), controller_interface::return_type::OK);
+    return controller_.get_node()->configure().id();
+  }
+
+  void assign_interfaces()
+  /// Loan all claimed interfaces to the controller, each gain starts at 10 plus its index.
+  {
+    std::vector<hardware_interface::LoanedStateInterface> state_loans;
+    for (const auto& description : describe(controller_.state_interface_configuration().names)) {
+      state_storage_.push_back(std::make_shared<hardware_interface::StateInterface>(description));
+      state_loans.emplace_back(state_storage_.back(), nullptr);
+    }
+    std::vector<hardware_interface::LoanedCommandInterface> command_loans;
+    for (const auto& description : describe(controller_.command_interface_configuration().names)) {
+      command_storage_.push_back(std::make_shared<hardware_interface::CommandInterface>(description));
+      command_loans.emplace_back(command_storage_.back(), nullptr);
+    }
+    for (std::size_t i = 4; i < 10; i++) {
+      ASSERT_TRUE(command_storage_.at(i)->set_value(10.0 + static_cast<double>(i)));
+    }
+    controller_.assign_interfaces(std::move(command_loans), std::move(state_loans));
+  }
+
+  double command(const std::size_t index) const
+  /// Read the current value of a command interface.
+  {
+    return duatic::controllers::compat::require_value(*command_storage_.at(index));
+  }
+
+  void expect_original_gains() const
+  /// Check that every gain has the value set by assign_interfaces().
+  {
+    for (std::size_t i = 4; i < 10; i++) {
+      EXPECT_DOUBLE_EQ(command(i), 10.0 + static_cast<double>(i)) << command_storage_.at(i)->get_name();
+    }
+  }
+
+  duatic::controllers::FreeDriveController controller_;
+  std::vector<hardware_interface::StateInterface::SharedPtr> state_storage_;
+  std::vector<hardware_interface::CommandInterface::SharedPtr> command_storage_;
+};
+
+TEST_F(FreeDriveControllerTest, ClaimsInterfacesInBlocksInParameterOrder)
+{
+  ASSERT_EQ(configure({ "joint2", "joint1" }), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  const std::vector<std::string> expected_commands = {
+    "joint2/position",
+    "joint1/position",
+    "joint2/velocity",
+    "joint1/velocity",
+    "joint2/p_gain",
+    "joint1/p_gain",
+    "joint2/i_gain",
+    "joint1/i_gain",
+    "joint2/d_gain",
+    "joint1/d_gain",
+    "gravity_compensation_controller/joint2/effort",
+    "gravity_compensation_controller/joint1/effort",
+  };
+  const std::vector<std::string> expected_states = { "joint2/position", "joint1/position", "joint2/velocity",
+                                                     "joint1/velocity" };
+  EXPECT_EQ(controller_.command_interface_configuration().names, expected_commands);
+  EXPECT_EQ(controller_.state_interface_configuration().names, expected_states);
+}
+
+TEST_F(FreeDriveControllerTest, TakesAllMovableJointsIfNoneAreConfigured)
+{
+  ASSERT_EQ(configure({}), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  const std::vector<std::string> expected_states = { "joint1/position", "joint2/position", "joint1/velocity",
+                                                     "joint2/velocity" };
+  EXPECT_EQ(controller_.state_interface_configuration().names, expected_states);
+}
+
+TEST_F(FreeDriveControllerTest, ClaimsContinuousBeforeRestrictedJoints)
+{
+  ASSERT_EQ(configure({ "joint1", "joint2" }, "continuous"), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  const std::vector<std::string> expected_commands = {
+    "joint2/position",
+    "joint1/position",
+    "joint2/velocity",
+    "joint1/velocity",
+    "joint2/p_gain",
+    "joint1/p_gain",
+    "joint2/i_gain",
+    "joint1/i_gain",
+    "joint2/d_gain",
+    "joint1/d_gain",
+    "gravity_compensation_controller/joint2/effort",
+    "gravity_compensation_controller/joint1/effort",
+  };
+  const std::vector<std::string> expected_states = { "joint2/position", "joint1/position", "joint2/velocity",
+                                                     "joint1/velocity" };
+  EXPECT_EQ(controller_.command_interface_configuration().names, expected_commands);
+  EXPECT_EQ(controller_.state_interface_configuration().names, expected_states);
+
+  assign_interfaces();
+  ASSERT_TRUE(state_storage_.at(0)->set_value(0.3));
+  ASSERT_TRUE(state_storage_.at(1)->set_value(-0.4));
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+            controller_interface::return_type::OK);
+  ASSERT_EQ(controller_.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_DOUBLE_EQ(command(0), 0.3);
+  EXPECT_DOUBLE_EQ(command(1), -0.4);
+}
+
+TEST_F(FreeDriveControllerTest, RejectsUnknownJoint)
+{
+  EXPECT_EQ(configure({ "joint1", "unknown" }), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+}
+
+TEST_F(FreeDriveControllerTest, RejectsJointWithSeveralDegreesOfFreedom)
+{
+  EXPECT_EQ(configure(kJoints, "planar"), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+}
+
+TEST_F(FreeDriveControllerTest, DampsWhileActiveAndRestoresControlOnDeactivation)
+{
+  ASSERT_EQ(configure(kJoints), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  assign_interfaces();
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+            controller_interface::return_type::OK);
+
+  // Two joints, so each block of the claim order holds two interfaces
+  for (std::size_t i = 2; i < 8; i++) {
+    EXPECT_DOUBLE_EQ(command(i), 0.0) << command_storage_.at(i)->get_name();
+  }
+  for (std::size_t i = 8; i < 10; i++) {
+    EXPECT_DOUBLE_EQ(command(i), 0.001) << command_storage_.at(i)->get_name();
+  }
+  for (std::size_t i = 10; i < 12; i++) {
+    EXPECT_DOUBLE_EQ(command(i), 0.0) << command_storage_.at(i)->get_name();
+  }
+
+  ASSERT_TRUE(state_storage_.at(0)->set_value(0.5));
+  ASSERT_EQ(controller_.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_DOUBLE_EQ(command(0), 0.5);
+  expect_original_gains();
+  for (std::size_t i = 10; i < 12; i++) {
+    EXPECT_TRUE(std::isnan(command(i))) << command_storage_.at(i)->get_name();
+  }
+}
+
+TEST_F(FreeDriveControllerTest, RestoresGainsIfActivationFails)
+{
+  ASSERT_EQ(configure(kJoints), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  assign_interfaces();
+  // A lock held by this thread makes the access from the activating thread fail
+  const auto activate = [this] {
+    return std::async(std::launch::async, [this] { return controller_.get_node()->activate().id(); }).get();
+  };
+
+  ASSERT_TRUE(state_storage_.at(0)->set_value(0.3));
+  ASSERT_TRUE(state_storage_.at(1)->set_value(-0.4));
+  {
+    const std::shared_lock<std::shared_mutex> unwritable(command_storage_.at(3)->get_mutex());
+    EXPECT_EQ(activate(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  }
+  expect_original_gains();
+  EXPECT_DOUBLE_EQ(command(0), 0.3);
+  EXPECT_DOUBLE_EQ(command(1), -0.4);
+
+  ASSERT_TRUE(state_storage_.at(0)->set_value(0.5));
+  {
+    const std::unique_lock<std::shared_mutex> unreadable(command_storage_.at(9)->get_mutex());
+    EXPECT_EQ(activate(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  }
+  expect_original_gains();
+  EXPECT_DOUBLE_EQ(command(0), 0.5);
+
+  {
+    const std::shared_lock<std::shared_mutex> unwritable(command_storage_.at(9)->get_mutex());
+    EXPECT_EQ(activate(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  }
+  expect_original_gains();
+
+  {
+    const std::shared_lock<std::shared_mutex> unwritable(command_storage_.at(11)->get_mutex());
+    EXPECT_EQ(activate(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  }
+  expect_original_gains();
+
+  // The controller stays inactive, so it can be activated again right away
+  EXPECT_EQ(activate(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
 }
 
 TEST(ControllerRegistryTest, EveryRegisteredControllerHasAnActivationCase)

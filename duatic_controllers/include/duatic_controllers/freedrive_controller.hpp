@@ -25,21 +25,22 @@
 #pragma once
 
 /*std*/
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
-#include <map>
+
+/*Eigen*/
+#include <Eigen/Core>  // NOLINT(build/include_order)
 
 /*ROS2*/
 #include <controller_interface/controller_interface.hpp>
-#include <rclcpp/subscription.hpp>
 #include <rclcpp_lifecycle/node_interfaces/lifecycle_node_interface.hpp>
 #include <rclcpp_lifecycle/state.hpp>
 #include <rclcpp/logging.hpp>
 
 /*project*/
 #include <duatic_controllers/freedrive_controller_parameters.hpp>
-#include <duatic_controllers/interface_utils.hpp>
 
 namespace duatic::controllers
 {
@@ -61,30 +62,50 @@ public:
 
   controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State& previous_state) override;
 
+  controller_interface::CallbackReturn on_error(const rclcpp_lifecycle::State& previous_state) override;
+
   controller_interface::return_type update(const rclcpp::Time& time, const rclcpp::Duration& period) override;
 
 private:
-  struct Gains
-  {
-    double p;
-    double i;
-    double d;
-  };
-
   // Access to controller parameters via generate_parameter_library
   std::unique_ptr<freedrive_controller::ParamListener> param_listener_;
   freedrive_controller::Params params_;
 
-  CommandInterfaceReferences joint_position_command_interfaces_;
-  CommandInterfaceReferences joint_velocity_command_interfaces_;
+  // Controlled joints, each interface block holds the continuous joints first, then the restricted ones
+  std::vector<std::string> continuous_joints_;  // without position limits
+  std::vector<std::string> restricted_joints_;  // with position limits
+  std::vector<double> preserved_gains_pid_;     // all p, then all i, then all d gains; empty while not active
 
-  CommandInterfaceReferences joint_p_gain_command_interfaces_;
-  CommandInterfaceReferences joint_i_gain_command_interfaces_;
-  CommandInterfaceReferences joint_d_gain_command_interfaces_;
-  StateInterfaceReferences joint_position_state_interfaces_;
+  // One entry per restricted joint, in rad or m
+  Eigen::VectorXd p_min_;  // lower position limits
+  Eigen::VectorXd p_max_;  // upper position limits
+  Eigen::VectorXd p_;      // measured positions
 
-  std::vector<Gains> previous_gains_;
+  // One entry per joint in claim order, in rad/s or m/s
+  Eigen::VectorXd v_min_;  // lower velocity limits, -inf if unlimited
+  Eigen::VectorXd v_max_;  // upper velocity limits, inf if unlimited
+  Eigen::VectorXd v_;      // measured velocities
 
-  std::atomic_bool active_{ false };
+  /**
+   * @brief Returns the number of controlled joints.
+   * @return Number of continuous and restricted joints.
+   */
+  inline std::size_t num_joints() const
+  {
+    return continuous_joints_.size() + restricted_joints_.size();
+  }
+
+  /**
+   * @brief Reads the positions of the restricted joints and the velocities of all joints.
+   * @return False if a state interface has no value.
+   * @pre The state interfaces are assigned.
+   */
+  bool read_states();
+
+  /**
+   * @brief Commands the measured positions, then writes the preserved gains back and forgets them.
+   * @note Does nothing if no interfaces are assigned.
+   */
+  void restore_control();
 };
 }  // namespace duatic::controllers

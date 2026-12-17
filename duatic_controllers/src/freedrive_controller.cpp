@@ -23,12 +23,21 @@
  */
 
 #include <duatic_controllers/freedrive_controller.hpp>
-#include <duatic_controllers/ros2_control_compat.hpp>
+
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <limits>
+#include <optional>
+
+#include <pinocchio/multibody/model.hpp>
+#include <pinocchio/parsers/urdf.hpp>
 
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
-#include <controller_interface/helpers.hpp>
-#include <lifecycle_msgs/msg/state.hpp>
 
+#include <duatic_controllers/ros2_control_compat.hpp>
+
+#include "pluginlib/class_list_macros.hpp"
 namespace duatic::controllers
 {
 FreeDriveController::FreeDriveController()
@@ -38,27 +47,42 @@ controller_interface::InterfaceConfiguration FreeDriveController::command_interf
 {
   controller_interface::InterfaceConfiguration config;
   config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  config.names.reserve(6 * num_joints());
 
-  const auto joints = params_.joints;
-  for (auto& joint : joints) {
-    config.names.emplace_back(joint + "/" + hardware_interface::HW_IF_POSITION);
-    config.names.emplace_back(joint + "/" + hardware_interface::HW_IF_VELOCITY);
-    config.names.emplace_back(joint + "/" + "p_gain");
-    config.names.emplace_back(joint + "/" + "i_gain");
-    config.names.emplace_back(joint + "/" + "d_gain");
+  // The interfaces are accessed by index, so this order must be kept
+  for (const char* interface :
+       { hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_VELOCITY, "p_gain", "i_gain", "d_gain" }) {
+    for (const std::string& joint : continuous_joints_) {
+      config.names.emplace_back(joint + "/" + interface);
+    }
+    for (const std::string& joint : restricted_joints_) {
+      config.names.emplace_back(joint + "/" + interface);
+    }
+  }
+  const std::string reference_prefix = params_.gravity_compensation_controller_name + "/";
+  for (const std::string& joint : continuous_joints_) {
+    config.names.emplace_back(reference_prefix + joint + "/" + hardware_interface::HW_IF_EFFORT);
+  }
+  for (const std::string& joint : restricted_joints_) {
+    config.names.emplace_back(reference_prefix + joint + "/" + hardware_interface::HW_IF_EFFORT);
   }
   return config;
 };
 
 controller_interface::InterfaceConfiguration FreeDriveController::state_interface_configuration() const
 {
-  // Claim the necessary state interfaces
   controller_interface::InterfaceConfiguration config;
   config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  config.names.reserve(2 * num_joints());
 
-  const auto joints = params_.joints;
-  for (auto& joint : joints) {
-    config.names.emplace_back(joint + "/" + hardware_interface::HW_IF_POSITION);
+  // The interfaces are accessed by index, so this order must be kept
+  for (const char* interface : { hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_VELOCITY }) {
+    for (const std::string& joint : continuous_joints_) {
+      config.names.emplace_back(joint + "/" + interface);
+    }
+    for (const std::string& joint : restricted_joints_) {
+      config.names.emplace_back(joint + "/" + interface);
+    }
   }
   return config;
 };
@@ -87,122 +111,127 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
   // get parameters from the listener in case they were updated
   params_ = param_listener_->get_params();
 
-  // check if joints are empty
-  if (params_.joints.empty()) {
-    RCLCPP_ERROR(get_node()->get_logger(), "'joints' parameter is empty.");
+  pinocchio::Model robot_model;
+  try {
+    pinocchio::urdf::buildModelFromXML(get_robot_description(), robot_model);
+  } catch (const std::exception& e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Failed to parse the robot description: %s", e.what());
     return controller_interface::CallbackReturn::FAILURE;
   }
+  // Skip Pinocchio's artificial root joint "universe"
+  const std::vector<std::string> robot_joints(robot_model.names.begin() + 1, robot_model.names.end());
+
+  continuous_joints_.clear();
+  restricted_joints_.clear();
+  for (const std::string& joint : params_.joints.empty() ? robot_joints : params_.joints) {
+    if (std::find(robot_joints.begin(), robot_joints.end(), joint) == robot_joints.end()) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' is not a movable joint of the robot description.",
+                   joint.c_str());
+      return controller_interface::CallbackReturn::FAILURE;
+    }
+    const pinocchio::JointModel& joint_model = robot_model.joints[robot_model.getJointId(joint)];
+    if (joint_model.nv() != 1) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' has %d DoF, only 1-DoF joints are supported.", joint.c_str(),
+                   joint_model.nv());
+      return controller_interface::CallbackReturn::FAILURE;
+    }
+    // Pinocchio represents the angle of a continuous joint by two values, its cosine and sine
+    if (joint_model.nq() == 2) {
+      RCLCPP_INFO(get_node()->get_logger(), "Joint '%s': continuous", joint.c_str());
+      continuous_joints_.push_back(joint);
+    } else {
+      RCLCPP_INFO(get_node()->get_logger(), "Joint '%s': position-restricted", joint.c_str());
+      restricted_joints_.push_back(joint);
+    }
+  }
+  if (num_joints() == 0) {
+    RCLCPP_ERROR(get_node()->get_logger(), "The robot description has no movable joints.");
+    return controller_interface::CallbackReturn::FAILURE;
+  }
+
+  const Eigen::Index restricted_count = static_cast<Eigen::Index>(restricted_joints_.size());
+  p_ = Eigen::VectorXd::Zero(restricted_count);
+  p_min_ = Eigen::VectorXd::Zero(restricted_count);
+  p_max_ = Eigen::VectorXd::Zero(restricted_count);
+  for (Eigen::Index i = 0; i < restricted_count; i++) {
+    const std::string& joint = restricted_joints_[static_cast<std::size_t>(i)];
+    const int q_idx = robot_model.joints[robot_model.getJointId(joint)].idx_q();
+    p_min_[i] = robot_model.lowerPositionLimit[q_idx];
+    p_max_[i] = robot_model.upperPositionLimit[q_idx];
+    RCLCPP_INFO(get_node()->get_logger(), "Position limits of '%s': [%.3f, %.3f]", joint.c_str(), p_min_[i], p_max_[i]);
+  }
+
+  const Eigen::Index joint_count = static_cast<Eigen::Index>(num_joints());
+  const Eigen::Index continuous_count = joint_count - restricted_count;
+  v_ = Eigen::VectorXd::Zero(joint_count);
+  v_min_ = Eigen::VectorXd::Zero(joint_count);
+  v_max_ = Eigen::VectorXd::Zero(joint_count);
+  for (Eigen::Index i = 0; i < joint_count; i++) {
+    const std::string& joint = i < continuous_count ?
+                                   continuous_joints_[static_cast<std::size_t>(i)] :
+                                   restricted_joints_[static_cast<std::size_t>(i - continuous_count)];
+    const int v_idx = robot_model.joints[robot_model.getJointId(joint)].idx_v();
+    // The model holds one limit for both directions
+    v_max_[i] = robot_model.velocityLimit[v_idx];
+    v_min_[i] = -v_max_[i];
+    RCLCPP_INFO(get_node()->get_logger(), "Velocity limits of '%s': [%.3f, %.3f]", joint.c_str(), v_min_[i], v_max_[i]);
+  }
+
+  preserved_gains_pid_.clear();
+  preserved_gains_pid_.reserve(3 * num_joints());
   return controller_interface::CallbackReturn::SUCCESS;
 };
 
 controller_interface::CallbackReturn
 FreeDriveController::on_activate([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
-  active_ = true;
-
-  // clear out vectors in case of restart
-  joint_position_command_interfaces_.clear();
-  joint_position_command_interfaces_.reserve(params_.joints.size());
-  joint_velocity_command_interfaces_.clear();
-  joint_velocity_command_interfaces_.reserve(params_.joints.size());
-  joint_position_state_interfaces_.clear();
-  joint_position_state_interfaces_.reserve(params_.joints.size());
-
-  joint_p_gain_command_interfaces_.clear();
-  joint_p_gain_command_interfaces_.reserve(params_.joints.size());
-  joint_i_gain_command_interfaces_.clear();
-  joint_i_gain_command_interfaces_.reserve(params_.joints.size());
-  joint_d_gain_command_interfaces_.clear();
-  joint_d_gain_command_interfaces_.reserve(params_.joints.size());
-
-  // get the actual interface in an ordered way (same order as the joints parameter)
-  if (!controller_interface::get_ordered_interfaces(command_interfaces_, params_.joints,
-                                                    hardware_interface::HW_IF_POSITION,
-                                                    joint_position_command_interfaces_)) {
-    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - position");
-    return controller_interface::CallbackReturn::FAILURE;
-  }
-  if (!controller_interface::get_ordered_interfaces(command_interfaces_, params_.joints,
-                                                    hardware_interface::HW_IF_VELOCITY,
-                                                    joint_velocity_command_interfaces_)) {
-    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - velocity");
-    return controller_interface::CallbackReturn::FAILURE;
-  }
-  if (!controller_interface::get_ordered_interfaces(command_interfaces_, params_.joints, "p_gain",
-                                                    joint_p_gain_command_interfaces_)) {
-    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - p_gain");
+  // INDIVIDUAL claims arrive complete and in the claimed order, so the interfaces are accessed by index
+  const std::size_t joint_count = num_joints();
+  if (command_interfaces_.size() != 6 * joint_count || state_interfaces_.size() != 2 * joint_count) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Got %zu command and %zu state interfaces, expected %zu and %zu.",
+                 command_interfaces_.size(), state_interfaces_.size(), 6 * joint_count, 2 * joint_count);
     return controller_interface::CallbackReturn::FAILURE;
   }
 
-  if (!controller_interface::get_ordered_interfaces(command_interfaces_, params_.joints, "i_gain",
-                                                    joint_i_gain_command_interfaces_)) {
-    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - i_gain");
-    return controller_interface::CallbackReturn::FAILURE;
-  }
+  // Returning FAILURE calls neither on_deactivate nor on_error, so restore the control before each return
+  assert(preserved_gains_pid_.empty());
+  auto command_it = command_interfaces_.begin() + static_cast<std::ptrdiff_t>(joint_count);
 
-  if (!controller_interface::get_ordered_interfaces(command_interfaces_, params_.joints, "d_gain",
-                                                    joint_d_gain_command_interfaces_)) {
-    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - d_gain");
-    return controller_interface::CallbackReturn::FAILURE;
-  }
-
-  if (!controller_interface::get_ordered_interfaces(
-          state_interfaces_, params_.joints, hardware_interface::HW_IF_POSITION, joint_position_state_interfaces_)) {
-    RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered state interfaces - position");
-    return controller_interface::CallbackReturn::FAILURE;
-  }
-
-  // Store previous gains
-  previous_gains_.clear();
-  const std::size_t joint_count = joint_position_state_interfaces_.size();
-  for (std::size_t i = 0; i < joint_count; i++) {
-    Gains g;
-    try {
-      g.p = duatic::controllers::compat::require_value(joint_p_gain_command_interfaces_[i].get());
-      g.i = duatic::controllers::compat::require_value(joint_i_gain_command_interfaces_[i].get());
-      g.d = duatic::controllers::compat::require_value(joint_d_gain_command_interfaces_[i].get());
-    } catch (const duatic::controllers::exceptions::MissingInterfaceValue& e) {
-      RCLCPP_ERROR(get_node()->get_logger(), "Failed to read previous PID gains for joint '%s': %s",
-                   params_.joints[i].c_str(), e.what());
-      return controller_interface::CallbackReturn::ERROR;
+  // Zero velocity, so the d gain only damps
+  for (std::size_t i = 0; i < joint_count; i++, ++command_it) {
+    if (!command_it->set_value(0.0)) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to write '%s'.", command_it->get_name().c_str());
+      restore_control();
+      return controller_interface::CallbackReturn::FAILURE;
     }
-    previous_gains_.emplace_back(g);
-
-    RCLCPP_DEBUG_STREAM(get_node()->get_logger(),
-                        "Previous gains: " << params_.joints[i] << " p: " << g.p << " i: " << g.i << " d: " << g.d);
   }
 
-  // Manipulate gains
-  for (std::size_t i = 0; i < joint_count; i++) {
-    // We disable the position tracking
-    if (!joint_p_gain_command_interfaces_[i].get().set_value(0.0)) {
-      RCLCPP_ERROR_STREAM(get_node()->get_logger(), params_.joints[i] << ": error setting p-gain");
+  // Preserve and replace all p, then all i, then all d gains: no position tracking, only damping
+  for (const double freedrive_gain : { 0.0, 0.0, params_.d_gain }) {
+    for (std::size_t i = 0; i < joint_count; i++, ++command_it) {
+      const std::optional<double> gain = duatic::controllers::compat::try_get_value(*command_it);
+      if (!gain.has_value()) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Failed to read '%s'.", command_it->get_name().c_str());
+        restore_control();
+        return controller_interface::CallbackReturn::FAILURE;
+      }
+      preserved_gains_pid_.push_back(gain.value());
+      if (!command_it->set_value(freedrive_gain)) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Failed to write '%s'.", command_it->get_name().c_str());
+        restore_control();
+        return controller_interface::CallbackReturn::FAILURE;
+      }
     }
-    if (!joint_i_gain_command_interfaces_[i].get().set_value(0.0)) {
-      RCLCPP_ERROR_STREAM(get_node()->get_logger(), params_.joints[i] << ": error setting i-gain");
-    }
-
-    const auto d_gain_value = params_.d_gain;
-    if (!joint_d_gain_command_interfaces_[i].get().set_value(d_gain_value)) {
-      RCLCPP_ERROR_STREAM(get_node()->get_logger(), params_.joints[i] << ": error setting d-gain");
-    }
-
-    RCLCPP_DEBUG_STREAM(get_node()->get_logger(),
-                        "Set gains: " << params_.joints[i] << " p: " << 0.0 << " i: " << 0.0 << " d: " << d_gain_value);
   }
+  assert(preserved_gains_pid_.size() == 3 * joint_count && "all gains must be preserved");
 
-  // Validate readings at startup
-  std::vector<double> current_positions;
-  for (std::size_t i = 0; i < joint_position_state_interfaces_.size(); i++) {
-    const double current_joint_position =
-        duatic::controllers::compat::require_value(joint_position_state_interfaces_.at(i).get());
-    current_positions.push_back(current_joint_position);
-  }
-
-  if (std::all_of(current_positions.begin(), current_positions.end(), [](const auto& val) { return val == 0.0; })) {
-    RCLCPP_FATAL_STREAM(get_node()->get_logger(), "All initial joint readings were 0.0 - this is indicates a critical "
-                                                  "error");
-    return controller_interface::CallbackReturn::FAILURE;
+  // No torque on top of the gravity compensation
+  for (; command_it != command_interfaces_.end(); ++command_it) {
+    if (!command_it->set_value(0.0)) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to write '%s'.", command_it->get_name().c_str());
+      restore_control();
+      return controller_interface::CallbackReturn::FAILURE;
+    }
   }
 
   return controller_interface::CallbackReturn::SUCCESS;
@@ -211,59 +240,85 @@ FreeDriveController::on_activate([[maybe_unused]] const rclcpp_lifecycle::State&
 controller_interface::CallbackReturn
 FreeDriveController::on_deactivate([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
-  // Restore controller gains
+  restore_control();
 
-  const std::size_t joint_count = joint_position_state_interfaces_.size();
+  // NaN is the unset reference, so the gravity compensation adds nothing
+  const std::size_t joint_count = num_joints();
   for (std::size_t i = 0; i < joint_count; i++) {
-    const auto& g = previous_gains_[i];
-    (void)joint_p_gain_command_interfaces_[i].get().set_value(g.p);
-    (void)joint_i_gain_command_interfaces_[i].get().set_value(g.i);
-    (void)joint_d_gain_command_interfaces_[i].get().set_value(g.d);
-    RCLCPP_DEBUG_STREAM(get_node()->get_logger(),
-                        "Restore gains: " << params_.joints[i] << " p: " << g.p << " i: " << g.i << " d: " << g.d);
+    (void)command_interfaces_[5 * joint_count + i].set_value(std::numeric_limits<double>::quiet_NaN());
   }
 
-  active_ = false;
   return controller_interface::CallbackReturn::SUCCESS;
 };
+
+controller_interface::CallbackReturn
+FreeDriveController::on_error([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
+{
+  restore_control();
+  return controller_interface::CallbackReturn::SUCCESS;
+};
+
+void FreeDriveController::restore_control()
+{
+  if (command_interfaces_.empty() || state_interfaces_.empty()) {
+    return;  // e.g. on_error after a failed configure
+  }
+  assert(preserved_gains_pid_.size() <= 3 * num_joints() && "preserved gains must not exceed 3 per joint");
+
+  // Hold the measured positions once the position tracking is back
+  auto command_it = command_interfaces_.begin();
+  auto state_it = state_interfaces_.begin();
+  for (std::size_t i = 0; i < num_joints(); i++, ++command_it, ++state_it) {
+    const std::optional<double> position = duatic::controllers::compat::try_get_value(*state_it);
+    if (!position.has_value()) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to read '%s'.", state_it->get_name().c_str());
+      continue;
+    }
+    if (!command_it->set_value(position.value())) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to restore '%s'.", command_it->get_name().c_str());
+    }
+  }
+
+  command_it += static_cast<std::ptrdiff_t>(num_joints());  // the velocities stay zero
+  for (const double gain : preserved_gains_pid_) {
+    if (!command_it->set_value(gain)) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to restore '%s'.", command_it->get_name().c_str());
+    }
+    ++command_it;
+  }
+  preserved_gains_pid_.clear();
+}
+
+bool FreeDriveController::read_states()
+{
+  // The positions of the restricted joints are directly followed by the velocities of all joints
+  auto state_it = state_interfaces_.begin() + static_cast<std::ptrdiff_t>(continuous_joints_.size());
+  for (Eigen::VectorXd* values : { &p_, &v_ }) {
+    for (double& value : *values) {
+      const std::optional<double> reading = duatic::controllers::compat::try_get_value(*state_it);
+      if (!reading.has_value()) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Failed to read '%s'.", state_it->get_name().c_str());
+        return false;
+      }
+      value = reading.value();
+      ++state_it;
+    }
+  }
+  assert(state_it == state_interfaces_.end() && "all velocities must be read");
+  return true;
+}
 
 controller_interface::return_type FreeDriveController::update([[maybe_unused]] const rclcpp::Time& time,
                                                               [[maybe_unused]] const rclcpp::Duration& period)
 {
-  const std::size_t joint_count = joint_position_state_interfaces_.size();
-
-  // Never the less we command the current joint position. This is only important when switching from this controller to
-  // another one
-  for (std::size_t i = 0; i < joint_count; i++) {
-    // Always command zero velocity as target
-    if (!joint_position_command_interfaces_.at(i).get().set_value(0.0)) {
-      RCLCPP_ERROR_STREAM(get_node()->get_logger(), "Error writing value to command interface (velocity): " << i);
-    }
-
-    // Now feedback the current position as target position
-    try {
-      const double current_joint_position =
-          duatic::controllers::compat::require_value(joint_position_state_interfaces_.at(i).get());
-
-      const bool success = joint_position_command_interfaces_.at(i).get().set_value(current_joint_position);
-
-      if (!success) {
-        RCLCPP_ERROR_STREAM(get_node()->get_logger(), "Error wring value to command interface: "
-                                                          << joint_position_command_interfaces_.at(i).get().get_name());
-        return controller_interface::return_type::ERROR;
-      }
-    } catch (const duatic::controllers::exceptions::MissingInterfaceValue& e) {
-      RCLCPP_ERROR(get_node()->get_logger(), "Failed to read joint position for '%s': %s", params_.joints[i].c_str(),
-                   e.what());
-      return controller_interface::return_type::ERROR;
-    }
+  if (!read_states()) {
+    return controller_interface::return_type::ERROR;
   }
+  // The commands set in on_activate stay valid, restore_control() updates the position targets
 
   return controller_interface::return_type::OK;
 };
 
 }  // namespace duatic::controllers
-
-#include "pluginlib/class_list_macros.hpp"
 
 PLUGINLIB_EXPORT_CLASS(duatic::controllers::FreeDriveController, controller_interface::ControllerInterface)

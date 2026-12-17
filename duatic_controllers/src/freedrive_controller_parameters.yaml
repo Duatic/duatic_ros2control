@@ -2,12 +2,18 @@ freedrive_controller:
   joints:
     type: string_array
     default_value: []
-    description: "Names of joints used by the controller"
+    description: "Names of joints used by the controller, all if empty"
     validation:
       unique<>: null
+  gravity_compensation_controller_name:
+    type: string
+    default_value: "gravity_compensation_controller"
+    description: "Name of the GravityCompensationController whose effort references are claimed"
+    validation:
+      not_empty<>: null
   d_gain:
     type: double
-    # These mini d gain values are needed because otherwise the controller on the drive will be disabled.
-    # Same value will be used for all drives
     default_value: 0.001
-    read_only: true
+    description: "Damping applied to all joints while free driving"
+    validation:
+      gt<>: [0.0]

@@ -32,9 +32,12 @@ None, only activate, deactivate
 
 | Name | Description | Default | Bounds |
 | ---- | ----------- | ------  | ------ |
-| `joints` | List of joint names as described in the URDF the controller shall handle | - | may not be empty |
-| `d_gain` | A stronger d-gain dampens the motion more | 0.001 | - |
+| `joints` | List of joint names as described in the URDF the controller shall handle, all movable joints if empty | [] | must exist in the URDF |
+| `gravity_compensation_controller_name` | Name of the GravityCompensationController whose effort references are claimed | "gravity_compensation_controller" | may not be empty |
+| `d_gain` | A stronger d-gain dampens the motion more | 0.001 | > 0.0 |
 
 ## Notes
+
+* The controller is chained to the `GravityCompensationController` and cannot be activated without it. All `joints` must also be configured there.
 
 * This controller used to be necessary because the interface selection was handled differently - now it is only there to dampen the motion which can improve the free drive feeling
