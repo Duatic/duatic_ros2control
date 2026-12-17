@@ -155,6 +155,12 @@ install(
   DIRECTORY include/
   DESTINATION include/${PROJECT_NAME}
 )
+# Component descriptions, with the parameter definitions they name
+install(DIRECTORY components DESTINATION share/${PROJECT_NAME})
+foreach(params IN LISTS PARAMETER_TARGETS)
+  install(FILES src/${params}.yaml DESTINATION share/${PROJECT_NAME}/parameters)
+endforeach()
+ament_index_register_resource(duatic_components)
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(${PUBLIC_DEPENDENCIES})
 

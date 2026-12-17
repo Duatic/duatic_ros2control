@@ -1,0 +1,5 @@
+component: freedrive_controller
+kind: controller
+plugin: duatic_controllers/FreeDriveController
+description: Lets the joints be moved by hand
+parameters: parameters/freedrive_controller_parameters.yaml

@@ -1,0 +1,5 @@
+component: force_torque_broadcaster
+kind: controller
+plugin: duatic_controllers/ForceTorqueBroadcaster
+description: Publishes the wrench at an end effector
+parameters: parameters/force_torque_broadcaster_parameters.yaml

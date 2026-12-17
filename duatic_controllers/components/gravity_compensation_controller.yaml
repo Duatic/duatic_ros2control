@@ -1,0 +1,5 @@
+component: gravity_compensation_controller
+kind: controller
+plugin: duatic_controllers/GravityCompensationController
+description: Compensates gravity on the joints
+parameters: parameters/gravity_compensation_controller_parameters.yaml
