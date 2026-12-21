@@ -34,9 +34,18 @@ None, only activate, deactivate
 | ---- | ----------- | ------  | ------ |
 | `joints` | List of joint names as described in the URDF the controller shall handle, all movable joints if empty | [] | must exist in the URDF |
 | `gravity_compensation_controller_name` | Name of the GravityCompensationController whose effort references are claimed | "gravity_compensation_controller" | may not be empty |
-| `d_gain` | A stronger d-gain dampens the motion more | 0.001 | > 0.0 |
+| `d_gain` | Minimum drive damping, applied while free driving inside the position and velocity limits | 0.01 | > 0.0 |
+| `position_limit_range` | Distance to a position limit in [rad] (linear joints: [m]) below which a torque pushes the joint back. It rises quadratically up to the maximum effort. | 0.1047 (6°) | > 0.0 |
+| `position_limit_relative_effort` | Push-back effort at a position limit as a fraction of the joint's URDF effort limit | 0.6 | (0.0, 1.0] |
+| `relative_max_velocity` | Velocity limit as a fraction of the joint's URDF velocity limit | 0.1 | (0.0, 1.0] |
+| `velocity_limit_range` | Width of the band below the velocity limit in which the damping rises, as a fraction of the velocity limit | 0.1 | (0.0, 1.0] |
+| `velocity_limit_release_time` | Time constant in [s] at which the velocity limit damping fades once a joint is slower again, it rises at once | 0.2 | > 0.0 |
+| `enable_introspection` | Publish `sigma_` (position weight), `t_` (velocity weight), `d_weight_` (d gain weight), `d_drive_` and `tau_` per joint through ros2_control introspection | true | - |
 
 ## Notes
+
+* Every controlled joint needs a finite, positive velocity and effort limit in the URDF, so continuous joints need a `<limit>` tag.
+* Close to a position limit and to the velocity limit, the drives' damping rises from `d_gain` up to the drives' own d gains, preserved on activation. Activation fails if a drive has no positive d gain. A drive that turns several joints, read from the hardware's `torque_coupling` parameters, damps with the largest weight of them, so a moving drive always damps.
 
 * The controller is chained to the `GravityCompensationController` and cannot be activated without it. All `joints` must also be configured there.
 

@@ -13,7 +13,45 @@ freedrive_controller:
       not_empty<>: null
   d_gain:
     type: double
-    default_value: 0.001
-    description: "Damping applied to all joints while free driving"
+    default_value: 0.01
+    description: "Minimum drive damping, applied while free driving inside the position and velocity limits"
     validation:
       gt<>: [0.0]
+  position_limit_range:
+    type: double
+    default_value: 0.10471975511965977  # 6 degrees
+    description: "Distance to a position limit in [rad] (linear joints: [m]) below which a torque pushes the joint back"
+    validation:
+      gt<>: [0.0]
+  position_limit_relative_effort:
+    type: double
+    default_value: 0.75
+    description: "Push-back effort at a position limit as a fraction of the joint's effort limit"
+    validation:
+      gt<>: [0.0]
+      lt_eq<>: [1.0]
+  relative_max_velocity:
+    type: double
+    default_value: 0.75
+    description: "Velocity limit while free driving as a fraction of the joint's velocity limit"
+    validation:
+      gt<>: [0.0]
+      lt_eq<>: [1.0]
+  velocity_limit_range:
+    type: double
+    default_value: 0.33
+    description: "Width of the band below the velocity limit in which the damping rises, as a fraction of the velocity limit"
+    validation:
+      gt<>: [0.0]
+      lt_eq<>: [1.0]
+  velocity_limit_release_time:
+    type: double
+    default_value: 0.2
+    description: "Time constant in [s] at which the velocity limit damping fades once a joint is slower again, it rises at once"
+    validation:
+      gt<>: [0.0]
+
+  enable_introspection:
+    type: bool
+    default_value: true
+    description: "Enable ros2control introspection for internal state monitoring"
