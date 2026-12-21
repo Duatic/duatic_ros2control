@@ -78,19 +78,19 @@ private:
   std::vector<std::string> restricted_joints_;  // with position limits
   std::vector<double> preserved_gains_pid_;     // all p, then all i, then all d gains; empty while not active
 
-  // One entry per restricted joint, in rad or m
-  Eigen::VectorXd p_lo_;       // lower position limits raised by the position limit range
-  Eigen::VectorXd p_hi_;       // upper position limits lowered by the position limit range
+  // One entry per restricted joint, in rad
+  Eigen::VectorXd p_lo_;       // lower position limits raised by the position limit margin
+  Eigen::VectorXd p_hi_;       // upper position limits lowered by the position limit margin
   Eigen::VectorXd p_;          // measured positions
   Eigen::VectorXd sigma_;      // position limit weight in [-1, 1], 1 at the upper and -1 at the lower limit
-  Eigen::VectorXd tau_limit_;  // in Nm or N, push-back effort at the position limits
+  Eigen::VectorXd tau_limit_;  // in Nm, push-back effort at the position limits
 
   // One entry per joint in claim order
-  Eigen::VectorXd v_;          // in rad/s or m/s, measured velocities
-  Eigen::VectorXd v_max_inv_;  // in s/rad or s/m, inverse velocity limits
-  Eigen::VectorXd t_;          // velocity limit weight in [0, 1], 1 at the velocity limit, fading with the release time
-  Eigen::VectorXd tau_;        // in Nm or N, commanded efforts on top of the gravity compensation
-  Eigen::VectorXd d_weight_;   // d gain weight in [0, 1], from d_gain to the drive's preserved d gain
+  Eigen::VectorXd v_;         // in rad/s, measured velocities
+  Eigen::VectorXd v_start_;   // in rad/s, velocities at which the velocity limit damping starts
+  Eigen::VectorXd t_;         // velocity limit weight in [0, 1], 1 at the velocity limit, fading with the release time
+  Eigen::VectorXd tau_;       // in Nm, commanded efforts on top of the gravity compensation
+  Eigen::VectorXd d_weight_;  // d gain weight in [0, 1], from d_gain to the drive's preserved d gain
 
   double velocity_release_alpha_{ 1.0 };  // share of a lower velocity weight taken over per update
 
@@ -129,8 +129,8 @@ private:
   void map_damping_to_drives();
 
   /**
-   * @brief Commands the measured positions, then writes the preserved gains back and forgets them.
-   * @note Does nothing if no interfaces are assigned. A joint without a finite position keeps its p and i gains at 0.
+   * @brief Commands the measured positions, writes the preserved gains back, forgets them and unsets the efforts.
+   * @note Does nothing without the full claim. A joint without a trackable position keeps its p and i gains at 0.
    */
   void restore_control();
 };

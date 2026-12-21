@@ -141,6 +141,14 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
                    joint_model.nv());
       return controller_interface::CallbackReturn::FAILURE;
     }
+    // Linear joints need linear (_lin) variants of all angular (_ang) position and velocity parameters
+    const std::string joint_type = joint_model.shortname();
+    if (joint_type == "JointModelPX" || joint_type == "JointModelPY" || joint_type == "JointModelPZ" ||
+        joint_type == "JointModelPrismaticUnaligned") {
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "Joint '%s' is linear, linear drives are not yet supported by the parameters.", joint.c_str());
+      return controller_interface::CallbackReturn::FAILURE;
+    }
     // Pinocchio represents the angle of a continuous joint by two values, its cosine and sine
     if (joint_model.nq() == 2) {
       RCLCPP_INFO(get_node()->get_logger(), "Joint '%s': continuous", joint.c_str());
@@ -156,7 +164,7 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
   }
 
   // Position limits, per restricted joint
-  const double range = params_.position_limit_range;
+  const double margin = params_.position_limit.margin_ang;
   const Eigen::Index restricted_count = static_cast<Eigen::Index>(restricted_joints_.size());
   p_ = Eigen::VectorXd::Zero(restricted_count);
   sigma_ = Eigen::VectorXd::Zero(restricted_count);
@@ -167,12 +175,13 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
     const int q_idx = robot_model.joints[robot_model.getJointId(joint)].idx_q();
     const double p_min = robot_model.lowerPositionLimit[q_idx];
     const double p_max = robot_model.upperPositionLimit[q_idx];
-    if (!(p_min + range < p_max - range)) {
-      RCLCPP_ERROR(get_node()->get_logger(), "The position limit ranges of '%s' overlap.", joint.c_str());
+    if (!std::isfinite(p_min) || !std::isfinite(p_max) || !(p_min + margin < p_max - margin)) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' needs finite position limits with room for motion.",
+                   joint.c_str());
       return controller_interface::CallbackReturn::FAILURE;
     }
-    p_lo_[i] = p_min + range;
-    p_hi_[i] = p_max - range;
+    p_lo_[i] = p_min + margin;
+    p_hi_[i] = p_max - margin;
     RCLCPP_INFO(get_node()->get_logger(),
                 "Position limits of '%s': [%.3f, %.3f], pushed back below %.3f and above %.3f", joint.c_str(), p_min,
                 p_max, p_lo_[i], p_hi_[i]);
@@ -182,7 +191,7 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
   const Eigen::Index joint_count = static_cast<Eigen::Index>(num_joints());
   const Eigen::Index continuous_count = joint_count - restricted_count;
   v_ = Eigen::VectorXd::Zero(joint_count);
-  v_max_inv_ = Eigen::VectorXd::Zero(joint_count);
+  v_start_ = Eigen::VectorXd::Zero(joint_count);
   t_ = Eigen::VectorXd::Zero(joint_count);
   tau_limit_ = Eigen::VectorXd::Zero(restricted_count);
   tau_ = Eigen::VectorXd::Zero(joint_count);
@@ -204,18 +213,22 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
     }
     if (is_restricted) {
       const Eigen::Index r = i - continuous_count;
-      tau_limit_[r] = params_.position_limit_relative_effort * effort_limit;
+      tau_limit_[r] = params_.position_limit.max_effort_rel * effort_limit;
       RCLCPP_INFO(get_node()->get_logger(), "Position limit effort of '%s': %.3f of %.3f", joint.c_str(), tau_limit_[r],
                   effort_limit);
-      // The field tau_limit * sigma^2 has the stiffness 2 * tau_limit / range at the limit, where |sigma| = 1
+      // The field tau_limit * sigma^2 has the stiffness 2 * tau_limit / margin at the limit, where |sigma| = 1
       RCLCPP_INFO(get_node()->get_logger(), "Maximum position limit stiffness of '%s': %.1f", joint.c_str(),
-                  2.0 * tau_limit_[r] / range);
+                  2.0 * tau_limit_[r] / margin);
     }
 
-    const double v_max = params_.relative_max_velocity * velocity_limit;
-    v_max_inv_[i] = 1.0 / v_max;
-    RCLCPP_INFO(get_node()->get_logger(), "Velocity limit of '%s': %.3f of %.3f, damped above %.3f", joint.c_str(),
-                v_max, velocity_limit, v_max * (1.0 - params_.velocity_limit_range));
+    v_start_[i] = velocity_limit - params_.velocity_limit.margin_ang;
+    if (!(v_start_[i] > 0.0)) {
+      RCLCPP_ERROR(get_node()->get_logger(), "The velocity limit margin of '%s' leaves no room for motion below %.3f.",
+                   joint.c_str(), velocity_limit);
+      return controller_interface::CallbackReturn::FAILURE;
+    }
+    RCLCPP_INFO(get_node()->get_logger(), "Velocity limit of '%s': %.3f, damped above %.3f", joint.c_str(),
+                velocity_limit, v_start_[i]);
   }
 
   if (!read_drive_joints()) {
@@ -231,9 +244,9 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
     return controller_interface::CallbackReturn::FAILURE;
   }
   velocity_release_alpha_ =
-      1.0 - std::exp(-1.0 / (static_cast<double>(get_update_rate()) * params_.velocity_limit_release_time));
+      1.0 - std::exp(-1.0 / (static_cast<double>(get_update_rate()) * params_.velocity_limit.release_time));
   RCLCPP_INFO(get_node()->get_logger(), "Velocity limit release: %.3f s, %.5f per update at %u Hz",
-              params_.velocity_limit_release_time, velocity_release_alpha_, get_update_rate());
+              params_.velocity_limit.release_time, velocity_release_alpha_, get_update_rate());
 
   // ros2control introspection
   if (params_.enable_introspection) {
@@ -304,8 +317,10 @@ FreeDriveController::on_activate([[maybe_unused]] const rclcpp_lifecycle::State&
   for (const double freedrive_gain : { 0.0, 0.0, params_.d_gain }) {
     for (std::size_t i = 0; i < joint_count; i++, ++command_it) {
       const std::optional<double> gain = duatic::controllers::compat::try_get_value(*command_it);
-      if (!gain.has_value()) {
-        RCLCPP_ERROR(get_node()->get_logger(), "Failed to read '%s'.", command_it->get_name().c_str());
+      // A non-finite gain would be written back on restore, which the hardware does not sanitize
+      if (!gain.has_value() || !std::isfinite(gain.value())) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Failed to read a finite value from '%s'.",
+                     command_it->get_name().c_str());
         restore_control();
         return controller_interface::CallbackReturn::FAILURE;
       }
@@ -325,7 +340,7 @@ FreeDriveController::on_activate([[maybe_unused]] const rclcpp_lifecycle::State&
     const std::string& drive = command_interfaces_[4 * joint_count + i].get_prefix_name();
     const double preserved_d_gain = preserved_gains_pid_[2 * joint_count + i];
     if (!(preserved_d_gain > 0.0)) {
-      RCLCPP_ERROR(get_node()->get_logger(), "Drive '%s' has no d gain to damp with.", drive.c_str());
+      RCLCPP_ERROR(get_node()->get_logger(), "Drive '%s' has no positive d gain to damp with.", drive.c_str());
       restore_control();
       return controller_interface::CallbackReturn::FAILURE;
     }
@@ -352,27 +367,21 @@ controller_interface::CallbackReturn
 FreeDriveController::on_deactivate([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
   restore_control();
-
-  // NaN is the unset reference, so the gravity compensation adds nothing
-  const std::size_t joint_count = num_joints();
-  for (std::size_t i = 0; i < joint_count; i++) {
-    (void)command_interfaces_[5 * joint_count + i].set_value(std::numeric_limits<double>::quiet_NaN());
-  }
-
   return controller_interface::CallbackReturn::SUCCESS;
 };
 
-controller_interface::CallbackReturn
-FreeDriveController::on_error([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
+controller_interface::CallbackReturn FreeDriveController::on_error(const rclcpp_lifecycle::State& previous_state)
 {
   restore_control();
-  return controller_interface::CallbackReturn::SUCCESS;
+  // The controller ends unconfigured without on_cleanup, which would leave the introspection registered
+  return on_cleanup(previous_state);
 };
 
 void FreeDriveController::restore_control()
 {
-  if (command_interfaces_.empty() || state_interfaces_.empty()) {
-    return;  // e.g. on_error after a failed configure
+  // The interfaces are accessed by index, so nothing is restored without the full claim, e.g. on_error while not active
+  if (command_interfaces_.size() != 6 * num_joints() || state_interfaces_.size() != 2 * num_joints()) {
+    return;
   }
   assert(preserved_gains_pid_.size() <= 3 * num_joints() && "preserved gains must not exceed 3 per joint");
 
@@ -382,18 +391,19 @@ void FreeDriveController::restore_control()
   for (std::size_t i = 0; i < num_joints(); i++, ++command_it, ++state_it) {
     const std::optional<double> position = duatic::controllers::compat::try_get_value(*state_it);
     if (!position.has_value() || !std::isfinite(position.value())) {
-      // An outdated or sanitized position target would make the joint jump, so its p and i gains stay 0
       RCLCPP_ERROR(get_node()->get_logger(), "Failed to read a finite value from '%s', its position is not tracked.",
                    state_it->get_name().c_str());
-      for (const std::size_t gain : { i, num_joints() + i }) {
-        if (gain < preserved_gains_pid_.size()) {
-          preserved_gains_pid_[gain] = 0.0;
-        }
-      }
+    } else if (!command_it->set_value(position.value())) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to neutralize '%s', its position is not tracked.",
+                   command_it->get_name().c_str());
+    } else {
       continue;
     }
-    if (!command_it->set_value(position.value())) {
-      RCLCPP_ERROR(get_node()->get_logger(), "Failed to restore '%s'.", command_it->get_name().c_str());
+    // An outdated or sanitized position target would make the joint jump, so its p and i gains stay 0
+    for (const std::size_t gain : { i, num_joints() + i }) {
+      if (gain < preserved_gains_pid_.size()) {
+        preserved_gains_pid_[gain] = 0.0;
+      }
     }
   }
 
@@ -405,6 +415,14 @@ void FreeDriveController::restore_control()
     ++command_it;
   }
   preserved_gains_pid_.clear();
+
+  // No torque on top of the gravity compensation
+  for (command_it = command_interfaces_.begin() + static_cast<std::ptrdiff_t>(5 * num_joints());
+       command_it != command_interfaces_.end(); ++command_it) {
+    if (!command_it->set_value(0.0)) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to clear '%s'.", command_it->get_name().c_str());
+    }
+  }
 }
 
 bool FreeDriveController::read_drive_joints()
@@ -560,15 +578,16 @@ controller_interface::return_type FreeDriveController::update([[maybe_unused]] c
 
   // position limits
   // sigma is 0 inside the limits and +-1 at the upper and lower limit, the push-back is quadratic in it
-  const double range = params_.position_limit_range;
-  sigma_.array() = ((p_ - p_hi_).array() / range).max(0.0).min(1.0) - ((p_lo_ - p_).array() / range).max(0.0).min(1.0);
+  const double position_margin = params_.position_limit.margin_ang;
+  sigma_.array() = ((p_ - p_hi_).array() / position_margin).max(0.0).min(1.0) -
+                   ((p_lo_ - p_).array() / position_margin).max(0.0).min(1.0);
   tau_.setZero();
   tau_.tail(restricted_count).array() = -tau_limit_.array() * sigma_.array() * sigma_.array().abs();
 
   // velocity limits
   // The weight rises smoothly from 0 at the start of the band to 1 at the velocity limit, computed in d_weight_
-  const double band = params_.velocity_limit_range;
-  d_weight_.array() = ((v_.array().abs() * v_max_inv_.array() - (1.0 - band)) / band).max(0.0).min(1.0);
+  const double velocity_margin = params_.velocity_limit.margin_ang;
+  d_weight_.array() = ((v_.array().abs() - v_start_.array()) / velocity_margin).max(0.0).min(1.0);
   d_weight_.array() = d_weight_.array().square() * (3.0 - 2.0 * d_weight_.array());
   // t follows a higher weight at once and fades towards a lower one, so the damping does not switch off between pushes
   t_ = d_weight_.cwiseMax(t_ + velocity_release_alpha_ * (d_weight_ - t_));
