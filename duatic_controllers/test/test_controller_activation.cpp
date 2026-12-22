@@ -414,7 +414,9 @@ protected:
       command_storage_.push_back(std::make_shared<hardware_interface::CommandInterface>(description));
       command_loans.emplace_back(command_storage_.back(), nullptr);
     }
-    for (std::size_t i = 4; i < 10; i++) {
+    // The p, i and d gains are the third to fifth of six blocks
+    const std::size_t joint_count = command_storage_.size() / 6;
+    for (std::size_t i = 2 * joint_count; i < 5 * joint_count; i++) {
       ASSERT_TRUE(command_storage_.at(i)->set_value(10.0 + static_cast<double>(i)));
     }
     controller_.assign_interfaces(std::move(command_loans), std::move(state_loans));
@@ -429,7 +431,8 @@ protected:
   void expect_original_gains() const
   /// Check that every gain has the value set by assign_interfaces().
   {
-    for (std::size_t i = 4; i < 10; i++) {
+    const std::size_t joint_count = command_storage_.size() / 6;
+    for (std::size_t i = 2 * joint_count; i < 5 * joint_count; i++) {
       EXPECT_DOUBLE_EQ(command(i), 10.0 + static_cast<double>(i)) << command_storage_.at(i)->get_name();
     }
   }
@@ -514,6 +517,21 @@ TEST_F(FreeDriveControllerTest, RejectsUnknownJoint)
 TEST_F(FreeDriveControllerTest, RejectsJointWithSeveralDegreesOfFreedom)
 {
   EXPECT_EQ(configure(kJoints, "planar"), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+}
+
+TEST_F(FreeDriveControllerTest, RejectsNonFiniteParameters)
+{
+  for (const char* name : { "d_gain", "position_limit.max_effort_rel" }) {
+    duatic::controllers::FreeDriveController controller;
+    controller_interface::ControllerInterfaceParams params;
+    params.controller_name = "freedrive_controller";
+    params.robot_description = kUrdf;
+    params.update_rate = kUpdateRate;
+    params.controller_manager_update_rate = kUpdateRate;
+    params.node_options = controller.define_custom_node_options().parameter_overrides(
+        { rclcpp::Parameter(name, std::numeric_limits<double>::quiet_NaN()) });
+    EXPECT_EQ(controller.init(params), controller_interface::return_type::ERROR) << name;
+  }
 }
 
 TEST_F(FreeDriveControllerTest, RejectsLinearJoint)
@@ -623,6 +641,45 @@ TEST_F(FreeDriveControllerTest, ScalesPositionLimitEffortWithEffortLimit)
   EXPECT_NEAR(command(11), -100.0, 1e-9);
 }
 
+TEST_F(FreeDriveControllerTest, AppliesParameterChangesOnReconfigure)
+{
+  ASSERT_EQ(configure(kJoints, "continuous", { { "position_limit.max_effort_rel", 0.3 } }),
+            lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  const std::vector<std::string> commands = controller_.command_interface_configuration().names;
+  const std::vector<std::string> states = controller_.state_interface_configuration().names;
+  ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  ASSERT_TRUE(controller_.get_node()->set_parameter({ "position_limit.max_effort_rel", 1.0 }).successful);
+  ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+
+  // Joints are rebuilt, not appended, and the new effort applies
+  EXPECT_EQ(controller_.command_interface_configuration().names, commands);
+  EXPECT_EQ(controller_.state_interface_configuration().names, states);
+  assign_interfaces();
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_TRUE(state_storage_.at(1)->set_value(3.0));
+  ASSERT_TRUE(state_storage_.at(3)->set_value(0.0));
+  ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+            controller_interface::return_type::OK);
+  EXPECT_NEAR(command(11), -100.0, 1e-9);
+}
+
+TEST_F(FreeDriveControllerTest, DampsOnlyContinuousJoints)
+{
+  // A single continuous joint, so no block holds a restricted joint
+  ASSERT_EQ(configure({ "joint2" }, "continuous"), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  assign_interfaces();
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  // The damping rises from 0.01 to the preserved d gain 14, the effort stays 0
+  for (const auto& [velocity, damping] : std::vector<std::pair<double, double>>{ { 0.0, 0.01 }, { 15.0, 14.0 } }) {
+    ASSERT_TRUE(state_storage_.at(1)->set_value(velocity));
+    ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+              controller_interface::return_type::OK);
+    EXPECT_NEAR(command(4), damping, 1e-9) << "moving at " << velocity;
+    EXPECT_DOUBLE_EQ(command(5), 0.0) << "moving at " << velocity;
+  }
+}
+
 TEST_F(FreeDriveControllerTest, RejectsNonFiniteReadings)
 {
   ASSERT_EQ(configure(kJoints), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
@@ -641,10 +698,10 @@ TEST_F(FreeDriveControllerTest, RejectsNonFiniteReadings)
 TEST_F(FreeDriveControllerTest, SchedulesDampingWithVelocityAndPosition)
 {
   // Both joints limited to 10 rad/s, so the band starts at 7 rad/s
-  // The short release makes each case independent of the one before
-  ASSERT_EQ(
-      configure(kJoints, "revolute", { { "velocity_limit.margin_ang", 3.0 }, { "velocity_limit.release_time", 1e-9 } }),
-      lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  // The shortest release leaves 13.5 % of a weight per update, below the position weight of the last case
+  ASSERT_EQ(configure(kJoints, "revolute",
+                      { { "velocity_limit.margin_ang", 3.0 }, { "velocity_limit.release_time", 0.001 } }),
+            lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   assign_interfaces();
   ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
 
@@ -701,6 +758,41 @@ TEST_F(FreeDriveControllerTest, FadesVelocityLimitDampingWithReleaseTime)
   EXPECT_LT(command(8), 0.2);
 }
 
+TEST_F(FreeDriveControllerTest, ResetsVelocityLimitDampingOnReactivation)
+{
+  ASSERT_EQ(configure(kJoints), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  assign_interfaces();
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_TRUE(state_storage_.at(2)->set_value(15.0));
+  ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+            controller_interface::return_type::OK);
+  ASSERT_NEAR(command(8), 18.0, 1e-9);
+
+  // At rest after reactivation the damping starts at the minimum, without a release
+  ASSERT_EQ(controller_.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_TRUE(state_storage_.at(2)->set_value(0.0));
+  ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+            controller_interface::return_type::OK);
+  EXPECT_DOUBLE_EQ(command(8), 0.01);
+}
+
+TEST_F(FreeDriveControllerTest, KeepsMinimumDampingAboveLowerDriveGain)
+{
+  ASSERT_EQ(configure(kJoints, "revolute", { { "d_gain", 5.0 } }), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  assign_interfaces();
+  ASSERT_TRUE(command_storage_.at(8)->set_value(2.0));
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  // Drive 1 with its own d gain of 2 stays at the minimum of 5, at rest and too fast
+  for (const double velocity : { 0.0, 15.0 }) {
+    ASSERT_TRUE(state_storage_.at(2)->set_value(velocity));
+    ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+              controller_interface::return_type::OK);
+    EXPECT_DOUBLE_EQ(command(8), 5.0) << "moving at " << velocity;
+  }
+}
+
 TEST_F(FreeDriveControllerTest, FailsActivationWithoutDriveDamping)
 {
   ASSERT_EQ(configure(kJoints), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
@@ -733,10 +825,10 @@ TEST_F(FreeDriveControllerTest, MapsDampingToCoupledDrives)
   hardware_node_->declare_parameter("torque_coupling.joints", rclcpp::ParameterValue(kJoints), descriptor);
   hardware_node_->declare_parameter("torque_coupling.matrix",
                                     rclcpp::ParameterValue(std::vector<double>{ 1.0, 1.0, 0.0, 1.0 }), descriptor);
-  // A velocity limit of 10 rad/s, the short release makes each case independent of the one before
-  ASSERT_EQ(
-      configure(kJoints, "revolute", { { "velocity_limit.margin_ang", 3.0 }, { "velocity_limit.release_time", 1e-9 } }),
-      lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  // A velocity limit of 10 rad/s, the cases are ordered so that no weight a drive takes is fading
+  ASSERT_EQ(configure(kJoints, "revolute",
+                      { { "velocity_limit.margin_ang", 3.0 }, { "velocity_limit.release_time", 0.001 } }),
+            lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   assign_interfaces();
   ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
 
@@ -747,10 +839,10 @@ TEST_F(FreeDriveControllerTest, MapsDampingToCoupledDrives)
   const std::vector<std::tuple<double, double, double, double>> expected_damping = {
     // velocity of joint1 and joint2, damping of drive 1 and 2
     { 0.0, 8.5, 0.01, half_way_2 },
+    { 8.5, 0.0, half_way_1, half_way_2 },
     { 15.0, 8.5, 18.0, 19.0 },
     // Moving against each other, drive 2 stands still while drive 1 moves, and drive 1 still damps fully
     { 15.0, -15.0, 18.0, 19.0 },
-    { 8.5, 0.0, half_way_1, half_way_2 },
   };
   for (const auto& [velocity_1, velocity_2, damping_1, damping_2] : expected_damping) {
     ASSERT_TRUE(state_storage_.at(2)->set_value(velocity_1));
@@ -759,6 +851,41 @@ TEST_F(FreeDriveControllerTest, MapsDampingToCoupledDrives)
               controller_interface::return_type::OK);
     EXPECT_NEAR(command(8), damping_1, 1e-9) << "moving at " << velocity_1 << " and " << velocity_2;
     EXPECT_NEAR(command(9), damping_2, 1e-9) << "moving at " << velocity_1 << " and " << velocity_2;
+  }
+
+  // At rest with joint1 at its upper limit, both drives take its full position weight
+  ASSERT_TRUE(state_storage_.at(0)->set_value(3.0));
+  ASSERT_TRUE(state_storage_.at(2)->set_value(0.0));
+  ASSERT_TRUE(state_storage_.at(3)->set_value(0.0));
+  ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+            controller_interface::return_type::OK);
+  EXPECT_NEAR(command(8), 18.0, 1e-9);
+  EXPECT_NEAR(command(9), 19.0, 1e-9);
+}
+
+TEST_F(FreeDriveControllerTest, RejectsInvalidTorqueCoupling)
+{
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.dynamic_typing = true;
+  hardware_node_->declare_parameter("torque_coupling.joints", rclcpp::ParameterValue(kJoints), descriptor);
+  hardware_node_->declare_parameter("torque_coupling.matrix",
+                                    rclcpp::ParameterValue(std::vector<double>{ 1.0, 0.0, 0.0, 1.0 }), descriptor);
+  ASSERT_EQ(configure(kJoints), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+
+  // Rows are the joints, columns the drives
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::vector<std::string> joints_3 = { "joint1", "joint2", "joint3" };
+  const std::vector<std::tuple<std::string, std::vector<std::string>, std::vector<double>>> couplings = {
+    { "size mismatch", kJoints, { 1.0, 0.0, 0.0 } },
+    { "uncontrolled joint", joints_3, { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0 } },
+    { "drive without joint", kJoints, { 0.0, 0.0, 0.0, 1.0 } },
+    { "non-finite entry", kJoints, { inf, 0.0, 0.0, 1.0 } },
+  };
+  for (const auto& [name, joints, matrix] : couplings) {
+    ASSERT_TRUE(hardware_node_->set_parameter({ "torque_coupling.joints", joints }).successful) << name;
+    ASSERT_TRUE(hardware_node_->set_parameter({ "torque_coupling.matrix", matrix }).successful) << name;
+    EXPECT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED) << name;
   }
 }
 
@@ -816,15 +943,18 @@ TEST_F(FreeDriveControllerTest, RestoresGainsIfActivationFails)
     return std::async(std::launch::async, [this] { return controller_.get_node()->activate().id(); }).get();
   };
 
+  ASSERT_TRUE(command_storage_.at(0)->set_value(1.5));
+  ASSERT_TRUE(command_storage_.at(1)->set_value(-1.5));
   ASSERT_TRUE(state_storage_.at(0)->set_value(0.3));
   ASSERT_TRUE(state_storage_.at(1)->set_value(-0.4));
   {
     const std::shared_lock<std::shared_mutex> unwritable(command_storage_.at(3)->get_mutex());
     EXPECT_EQ(activate(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   }
+  // No p gain was replaced yet, so both joints keep tracking their original targets
   expect_original_gains();
-  EXPECT_DOUBLE_EQ(command(0), 0.3);
-  EXPECT_DOUBLE_EQ(command(1), -0.4);
+  EXPECT_DOUBLE_EQ(command(0), 1.5);
+  EXPECT_DOUBLE_EQ(command(1), -1.5);
 
   ASSERT_TRUE(state_storage_.at(0)->set_value(0.5));
   {

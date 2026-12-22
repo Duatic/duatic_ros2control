@@ -25,6 +25,7 @@
 #pragma once
 
 /*std*/
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -37,7 +38,6 @@
 #include <controller_interface/controller_interface.hpp>
 #include <rclcpp_lifecycle/node_interfaces/lifecycle_node_interface.hpp>
 #include <rclcpp_lifecycle/state.hpp>
-#include <rclcpp/logging.hpp>
 
 /*project*/
 #include <duatic_controllers/freedrive_controller_parameters.hpp>
@@ -47,8 +47,8 @@ namespace duatic::controllers
 class FreeDriveController : public controller_interface::ControllerInterface
 {
 public:
-  FreeDriveController();
-  ~FreeDriveController() = default;
+  FreeDriveController() = default;
+  ~FreeDriveController() override = default;
 
   controller_interface::InterfaceConfiguration command_interface_configuration() const override;
 
@@ -69,67 +69,69 @@ public:
   controller_interface::return_type update(const rclcpp::Time& time, const rclcpp::Duration& period) override;
 
 private:
-  // Access to controller parameters via generate_parameter_library
   std::unique_ptr<freedrive_controller::ParamListener> param_listener_;
   freedrive_controller::Params params_;
 
-  // Controlled joints, each interface block holds the continuous joints first, then the restricted ones
+  // Each interface block holds the continuous joints first, then the restricted ones
   std::vector<std::string> continuous_joints_;  // without position limits
   std::vector<std::string> restricted_joints_;  // with position limits
   std::vector<double> preserved_gains_pid_;     // all p, then all i, then all d gains; empty while not active
 
-  // One entry per restricted joint, in rad
-  Eigen::VectorXd p_lo_;       // lower position limits raised by the position limit margin
-  Eigen::VectorXd p_hi_;       // upper position limits lowered by the position limit margin
-  Eigen::VectorXd p_;          // measured positions
-  Eigen::VectorXd sigma_;      // position limit weight in [-1, 1], 1 at the upper and -1 at the lower limit
+  // One entry per restricted joint
+  Eigen::VectorXd p_lo_;       // in rad, lower position limits raised by the margin
+  Eigen::VectorXd p_hi_;       // in rad, upper position limits lowered by the margin
   Eigen::VectorXd tau_limit_;  // in Nm, push-back effort at the position limits
+#ifndef NDEBUG
+  Eigen::VectorXd tau_;  // in Nm, commanded push-back efforts, debug builds only
+#endif
 
   // One entry per joint in claim order
-  Eigen::VectorXd v_;         // in rad/s, measured velocities
-  Eigen::VectorXd v_start_;   // in rad/s, velocities at which the velocity limit damping starts
-  Eigen::VectorXd t_;         // velocity limit weight in [0, 1], 1 at the velocity limit, fading with the release time
-  Eigen::VectorXd tau_;       // in Nm, commanded efforts on top of the gravity compensation
-  Eigen::VectorXd d_weight_;  // d gain weight in [0, 1], from d_gain to the drive's preserved d gain
+  Eigen::VectorXd sigma_;     // position limit weight in [-1, 1], 0 for continuous joints, read as positions first
+  Eigen::VectorXd d_weight_;  // d gain weight in [0, 1], read as velocities first
+  Eigen::VectorXd v_start_;   // in rad/s, start of the velocity limit damping
+  Eigen::VectorXd t_;         // velocity limit weight in [0, 1], fading with the release time
 
   double velocity_release_alpha_{ 1.0 };  // share of a lower velocity weight taken over per update
 
-  // One entry per drive, named and ordered as the joints
+  static constexpr std::chrono::seconds service_timeout{ 5 };  // for the requests to the hardware nodes at configure
+
+  // One column per drive, named and ordered as the joints
   Eigen::MatrixXd drive_joints_;  // 1 where the drive (column) turns the joint (row), else 0
-  Eigen::VectorXd d_drive_;       // drive damping sent to the drives
 
   /**
    * @brief Returns the number of controlled joints.
    * @return Number of continuous and restricted joints.
    */
-  inline std::size_t num_joints() const
+  std::size_t num_joints() const
   {
     return continuous_joints_.size() + restricted_joints_.size();
   }
 
   /**
    * @brief Reads which drive turns which joint from the hardware nodes into drive_joints_.
-   * @return False if a hardware node is not reachable, a drive turns a joint that is not controlled or no joint.
+   * @return False if the hardware cannot be parsed, reached or read, or a drive turns no or an uncontrolled joint.
    * @note Without a published coupling every joint has its own drive.
    */
   bool read_drive_joints();
 
   /**
-   * @brief Reads the positions of the restricted joints and the velocities of all joints.
+   * @brief Reads the positions of the restricted joints into sigma_ and the velocities of all joints into d_weight_.
    * @return False if a state interface has no finite value.
    * @pre The state interfaces are assigned.
    */
   bool read_states();
 
   /**
-   * @brief Turns the d gain weights of the joints in d_weight_ into the damping of the drives in d_drive_.
-   * @note Each drive damps with the largest weight of the joints it turns, so a moving drive always damps.
-   * @pre The controller is active, so the preserved gains are available as the highest drive damping.
+   * @brief Returns the damping of one drive from the d gain weights d_weight_ of the joints.
+   * @param drive Index of the drive, ordered as the joints.
+   * @return Damping between d_gain and the drive's preserved d gain.
+   * @note The drive damps with the largest weight of the joints it turns, so a moving drive always damps.
+   * @pre The controller is active and d_weight_ holds the d gain weights of this update.
    */
-  void map_damping_to_drives();
+  double drive_damping(Eigen::Index drive) const;
 
   /**
-   * @brief Commands the measured positions, writes the preserved gains back, forgets them and unsets the efforts.
+   * @brief Commands the measured positions, writes the preserved gains back, forgets them and zeroes the efforts.
    * @note Does nothing without the full claim. A joint without a trackable position keeps its p and i gains at 0.
    */
   void restore_control();
