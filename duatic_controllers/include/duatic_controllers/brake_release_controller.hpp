@@ -90,6 +90,7 @@ private:
     // Position loop gains of the drive before the search
     double p_gain{};
     double i_gain{};
+    double d_gain{};
   };
 
   // Access to controller parameters via generate_parameter_library
@@ -100,6 +101,7 @@ private:
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> joint_velocity_command_interfaces_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> joint_p_gain_command_interfaces_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> joint_i_gain_command_interfaces_;
+  std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> joint_d_gain_command_interfaces_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> effort_reference_interfaces_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> brake_target_command_interfaces_;
 
@@ -132,7 +134,7 @@ private:
   /**
    * @brief command a joint position target at zero velocity
    */
-  void command_joint(std::size_t index, double position);
+  void command_joint(std::size_t index, double position, double velocity);
   /**
    * @brief command the joint torques that put the torque offset of each drive on its motor
    */

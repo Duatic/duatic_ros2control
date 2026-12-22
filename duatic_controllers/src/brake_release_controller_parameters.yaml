@@ -7,19 +7,19 @@ brake_release_controller:
       unique<>: null
   torque_rate:
     type: double
-    default_value: 20.0
+    default_value: 2.0
     description: "Rate in 'auto' mode in [Nm/s] at which the torque offset changes"
     validation:
       gt<>: [0.0]
   max_drive_torque:
     type: double_array
-    default_value: [12.0]
+    default_value: [6.0]
     description: "Largest torque offset in 'auto' mode in [Nm] per drive, added on top of the gravity compensation. One value for all drives, or one per joint."
     validation:
       lower_element_bounds<>: [0.0]
   stop_velocity:
     type: double
-    default_value: 0.02
+    default_value: 0.2
     description: "Drive speed in 'auto' mode in [rad/s], below which a drive counts as stopped."
     validation:
       gt<>: [0.0]
@@ -40,3 +40,9 @@ brake_release_controller:
     read_only: true
     validation:
       one_of<>: [["auto", "manual"]]
+  d_gain:
+    type: double
+    # These mini d gain values are needed because otherwise the controller on the drive will be disabled.
+    # Same value will be used for all drives
+    default_value: 1.0
+    read_only: true
