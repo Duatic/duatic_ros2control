@@ -77,6 +77,7 @@ controller_interface::InterfaceConfiguration BrakeReleaseController::command_int
       config.names.emplace_back(joint + "/" + hardware_interface::HW_IF_VELOCITY);
       config.names.emplace_back(joint + "/" + "p_gain");
       config.names.emplace_back(joint + "/" + "i_gain");
+      config.names.emplace_back(joint + "/" + "d_gain");
     }
     config.names.emplace_back(joint + "/" + "target_brake_state");
   }
@@ -174,6 +175,8 @@ BrakeReleaseController::on_activate([[maybe_unused]] const rclcpp_lifecycle::Sta
   joint_p_gain_command_interfaces_.reserve(params_.joints.size());
   joint_i_gain_command_interfaces_.clear();
   joint_i_gain_command_interfaces_.reserve(params_.joints.size());
+  joint_d_gain_command_interfaces_.clear();
+  joint_d_gain_command_interfaces_.reserve(params_.joints.size());
   effort_reference_interfaces_.clear();
   effort_reference_interfaces_.reserve(params_.joints.size());
   brake_target_command_interfaces_.clear();
@@ -233,6 +236,11 @@ BrakeReleaseController::on_activate([[maybe_unused]] const rclcpp_lifecycle::Sta
       RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - i_gain");
       return controller_interface::CallbackReturn::FAILURE;
     }
+    if (!controller_interface::get_ordered_interfaces(command_interfaces_, params_.joints, "d_gain",
+                                                      joint_d_gain_command_interfaces_)) {
+      RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - d_gain");
+      return controller_interface::CallbackReturn::FAILURE;
+    }
     if (!controller_interface::get_ordered_interfaces(command_interfaces_, reference_joint_names(),
                                                       hardware_interface::HW_IF_EFFORT, effort_reference_interfaces_)) {
       RCLCPP_WARN(get_node()->get_logger(), "Could not get ordered command interfaces - effort reference");
@@ -244,18 +252,21 @@ BrakeReleaseController::on_activate([[maybe_unused]] const rclcpp_lifecycle::Sta
         position = duatic::controllers::compat::require_value(joint_position_state_interfaces_.at(i).get());
         probes_[i].p_gain = duatic::controllers::compat::require_value(joint_p_gain_command_interfaces_.at(i).get());
         probes_[i].i_gain = duatic::controllers::compat::require_value(joint_i_gain_command_interfaces_.at(i).get());
+        probes_[i].d_gain = duatic::controllers::compat::require_value(joint_d_gain_command_interfaces_.at(i).get());
       } catch (const duatic::controllers::exceptions::MissingInterfaceValue& e) {
         RCLCPP_ERROR(get_node()->get_logger(), "Failed to read the state of joint '%s': %s", params_.joints[i].c_str(),
                      e.what());
         return controller_interface::CallbackReturn::ERROR;
       }
       // A hand back before the first update then holds the joint where it is
-      command_joint(i, position);
+      command_joint(i, position, 0.0);
     }
     // Without the position loop the offset alone acts on the pin, while the drive's damping stays
+    const auto d_gain_value = params_.d_gain;
     for (std::size_t i = 0; i < probes_.size(); i++) {
       if (!joint_p_gain_command_interfaces_.at(i).get().set_value(0.0) ||
-          !joint_i_gain_command_interfaces_.at(i).get().set_value(0.0)) {
+          !joint_i_gain_command_interfaces_.at(i).get().set_value(0.0) ||
+          !joint_d_gain_command_interfaces_.at(i).get().set_value(d_gain_value)) {
         RCLCPP_WARN(get_node()->get_logger(), "Failed to disable the position loop of joint '%s'",
                     params_.joints[i].c_str());
       }
@@ -319,9 +330,8 @@ controller_interface::return_type BrakeReleaseController::update([[maybe_unused]
     finished = true;
     for (std::size_t i = 0; i < params_.joints.size(); i++) {
       auto& probe = probes_[i];
-      if (probe.level >= sweep_levels.size()) {
-        continue;
-      }
+      // The position target follows the joint, so the position loop takes over where the joint is, and a coupled drive
+      // already handed back keeps holding its own joint
 
       double position{};
       try {
@@ -331,35 +341,46 @@ controller_interface::return_type BrakeReleaseController::update([[maybe_unused]
                      params_.joints[i].c_str(), e.what());
         return controller_interface::return_type::ERROR;
       }
-
-      if (is_brake_released(brake_released_state_interfaces_.at(i).get())) {
+      // the brake is released if we reached the maximum probe level. We removed the offset nd command 0 rad/s velocity to hold the joint where it is.
+      if (probe.level >= sweep_levels.size()) {
+        command_joint(i, position, 0.0);
+        continue;
+      }
+      // check if we reached the velocity threshold and the brake is released. Then reduce the brake current and stop the torque moving the joint.
+      const auto reached_velocity = std::abs(drive_velocity(i)) > params_.stop_velocity;
+      if ((reached_velocity && is_brake_released(brake_released_state_interfaces_.at(i).get()))) {
         RCLCPP_INFO_STREAM(get_node()->get_logger(), "Brake released, holding joint: " << params_.joints[i]);
         probe.level = sweep_levels.size();
+        probe.offset = 0.0;
+        command_joint(i, position, 0.0);
         hold_brake(i);
       } else {
         const double level = sweep_levels[probe.level] * max_drive_torque(i);
-        probe.offset = std::clamp(level, probe.offset - step, probe.offset + step);
-        if (probe.offset == level) {
-          // A level is held while the drive moves in the pushed direction
-          const double direction = (level > 0.0) - (level < 0.0);
-          if (drive_velocity(i) * direction < params_.stop_velocity) {
+        // we want to move the joint in the direction of the torque offset. The D-part of the PID controller is active
+        // we ramp up the torque offset untill the joint movesand keep moving at a constant speed until the motor has
+        // moved enough and the is_brake_released signal is set in the hardware interface.
+        double velocity = (level > 0.0 ? 1.5 * params_.stop_velocity : -1.5 * params_.stop_velocity);
+        // If we are already moving we just have to wait with a constant torque offset. Other wise increase the offset untill the limit for th step is reached.
+        if(!reached_velocity) {
+          probe.offset = std::clamp(level, probe.offset - step, probe.offset + step);
+          // Continue with the next level which is in alternating direction or has a higher torque.
+          if (probe.offset == level) {
+            probe.offset = 0.0;
+            velocity = 0.0;
             if (++probe.level < sweep_levels.size()) {
               RCLCPP_INFO_STREAM(get_node()->get_logger(), "No release up to "
-                                                               << std::abs(level)
-                                                               << " Nm, changing direction: " << params_.joints[i]);
+                                                                << std::abs(level)
+                                                                << " Nm, changing direction: " << params_.joints[i]);
             }
           }
         }
+        // command current position and desired velocity.
+        command_joint(i, position, velocity);
       }
 
-      // The position target follows the joint, so the position loop takes over where the joint is, and a coupled drive
-      // already handed back keeps holding its own joint
-      command_joint(i, position);
       if (probe.level < sweep_levels.size()) {
         finished = false;
-      } else {
-        hand_back(i);
-      }
+      } 
     }
     command_offsets();
   }
@@ -377,6 +398,9 @@ controller_interface::return_type BrakeReleaseController::update([[maybe_unused]
     // Released brakes are in hold already, the others stayed excited in case a coupled drive unloaded them late
     hold_brakes();
     if (all_brakes_released()) {
+      for (std::size_t i = 0; i < params_.joints.size(); i++) {
+        hand_back(i);
+      }
       RCLCPP_INFO_STREAM(get_node()->get_logger(), "All brakes released and put to hold state, deactivating");
       request_deactivation();
     } else {
@@ -425,10 +449,10 @@ void BrakeReleaseController::hold_brake(std::size_t index)
   }
 }
 
-void BrakeReleaseController::command_joint(std::size_t index, double position)
+void BrakeReleaseController::command_joint(std::size_t index, double position, double velocity)
 {
   if (!joint_position_command_interfaces_.at(index).get().set_value(position) ||
-      !joint_velocity_command_interfaces_.at(index).get().set_value(0.0)) {
+      !joint_velocity_command_interfaces_.at(index).get().set_value(velocity)) {
     RCLCPP_WARN(get_node()->get_logger(), "Failed to set command for joint '%s'", params_.joints[index].c_str());
   }
 }
@@ -468,7 +492,8 @@ void BrakeReleaseController::hand_back(std::size_t index)
   auto& probe = probes_.at(index);
   probe.offset = 0.0;
   if (!joint_p_gain_command_interfaces_.at(index).get().set_value(probe.p_gain) ||
-      !joint_i_gain_command_interfaces_.at(index).get().set_value(probe.i_gain)) {
+      !joint_i_gain_command_interfaces_.at(index).get().set_value(probe.i_gain) ||
+      !joint_d_gain_command_interfaces_.at(index).get().set_value(probe.d_gain)) {
     RCLCPP_ERROR(get_node()->get_logger(), "Failed to hand back joint '%s'", params_.joints[index].c_str());
   }
 }
@@ -602,12 +627,14 @@ BrakeReleaseController::on_cleanup([[maybe_unused]] const rclcpp_lifecycle::Stat
 controller_interface::CallbackReturn
 BrakeReleaseController::on_error([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
+  // TODO: reset all changed parameters to their original values
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
 controller_interface::CallbackReturn
 BrakeReleaseController::on_shutdown([[maybe_unused]] const rclcpp_lifecycle::State& previous_state)
 {
+  // TODO: reset all changed parameters to their original values
   return controller_interface::CallbackReturn::SUCCESS;
 }
 }  // namespace duatic::controllers
