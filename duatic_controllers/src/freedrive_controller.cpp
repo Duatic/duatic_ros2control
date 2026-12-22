@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstddef>
 #include <optional>
+#include <unordered_map>
 
 #include <pinocchio/multibody/model.hpp>
 #include <pinocchio/parsers/urdf.hpp>
@@ -119,61 +120,74 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
   // Skip Pinocchio's root joint "universe"
   const std::vector<std::string> robot_joints(robot_model.names.begin() + 1, robot_model.names.end());
 
+  using JointGroup = freedrive_controller::Params::JointGroups::MapNames;
+  std::unordered_map<std::string, const JointGroup*> joint_group;  // joint name -> its group
   continuous_joints_.clear();
   restricted_joints_.clear();
-  for (const std::string& joint : params_.joints.empty() ? robot_joints : params_.joints) {
-    if (std::find(robot_joints.begin(), robot_joints.end(), joint) == robot_joints.end()) {
-      RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' is not a movable joint of the robot description.",
-                   joint.c_str());
-      return controller_interface::CallbackReturn::FAILURE;
+  for (const std::string& group_name : params_.joint_groups.names) {
+    const JointGroup& group = params_.joint_groups.names_map.at(group_name);
+    for (const std::string& joint : group.joints) {
+      if (!joint_group.emplace(joint, &group).second) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' is in more than one joint group.", joint.c_str());
+        return controller_interface::CallbackReturn::FAILURE;
+      }
+      if (std::find(robot_joints.begin(), robot_joints.end(), joint) == robot_joints.end()) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' is not a movable joint of the robot description.",
+                     joint.c_str());
+        return controller_interface::CallbackReturn::FAILURE;
+      }
+      const pinocchio::JointModel& joint_model = robot_model.joints[robot_model.getJointId(joint)];
+      if (joint_model.nv() != 1) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' has %d DoF, only 1-DoF joints are supported.", joint.c_str(),
+                     joint_model.nv());
+        return controller_interface::CallbackReturn::FAILURE;
+      }
+      // Linear joints would need _lin variants of the _ang parameters
+      const std::string joint_type = joint_model.shortname();
+      if (joint_type == "JointModelPX" || joint_type == "JointModelPY" || joint_type == "JointModelPZ" ||
+          joint_type == "JointModelPrismaticUnaligned") {
+        RCLCPP_ERROR(get_node()->get_logger(),
+                     "Joint '%s' is linear, linear drives are not yet supported by the parameters.", joint.c_str());
+        return controller_interface::CallbackReturn::FAILURE;
+      }
+      // Pinocchio stores the angle of a continuous joint as cosine and sine
+      if (joint_model.nq() == 2) {
+        RCLCPP_DEBUG(get_node()->get_logger(), "Joint '%s' of group '%s': continuous", joint.c_str(),
+                     group_name.c_str());
+        continuous_joints_.push_back(joint);
+      } else {
+        RCLCPP_DEBUG(get_node()->get_logger(), "Joint '%s' of group '%s': position-restricted", joint.c_str(),
+                     group_name.c_str());
+        restricted_joints_.push_back(joint);
+      }
     }
-    const pinocchio::JointModel& joint_model = robot_model.joints[robot_model.getJointId(joint)];
-    if (joint_model.nv() != 1) {
-      RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' has %d DoF, only 1-DoF joints are supported.", joint.c_str(),
-                   joint_model.nv());
-      return controller_interface::CallbackReturn::FAILURE;
-    }
-    // Linear joints would need _lin variants of the _ang parameters
-    const std::string joint_type = joint_model.shortname();
-    if (joint_type == "JointModelPX" || joint_type == "JointModelPY" || joint_type == "JointModelPZ" ||
-        joint_type == "JointModelPrismaticUnaligned") {
-      RCLCPP_ERROR(get_node()->get_logger(),
-                   "Joint '%s' is linear, linear drives are not yet supported by the parameters.", joint.c_str());
-      return controller_interface::CallbackReturn::FAILURE;
-    }
-    // Pinocchio stores the angle of a continuous joint as cosine and sine
-    if (joint_model.nq() == 2) {
-      RCLCPP_DEBUG(get_node()->get_logger(), "Joint '%s': continuous", joint.c_str());
-      continuous_joints_.push_back(joint);
-    } else {
-      RCLCPP_DEBUG(get_node()->get_logger(), "Joint '%s': position-restricted", joint.c_str());
-      restricted_joints_.push_back(joint);
-    }
-  }
-  if (num_joints() == 0) {
-    RCLCPP_ERROR(get_node()->get_logger(), "The robot description has no movable joints.");
-    return controller_interface::CallbackReturn::FAILURE;
   }
 
-  const double margin = params_.position_limit.margin_ang;
   const Eigen::Index restricted_count = static_cast<Eigen::Index>(restricted_joints_.size());
   p_lo_ = Eigen::VectorXd::Zero(restricted_count);
   p_hi_ = Eigen::VectorXd::Zero(restricted_count);
-  for (Eigen::Index i = 0; i < restricted_count; i++) {
-    const std::string& joint = restricted_joints_[static_cast<std::size_t>(i)];
+  position_margin_inv_ = Eigen::VectorXd::Zero(restricted_count);
+  tau_limit_ = Eigen::VectorXd::Zero(restricted_count);
+#ifndef NDEBUG
+  tau_ = Eigen::VectorXd::Zero(restricted_count);
+#endif
+  for (Eigen::Index r = 0; r < restricted_count; r++) {
+    const std::string& joint = restricted_joints_[static_cast<std::size_t>(r)];
     const int q_idx = robot_model.joints[robot_model.getJointId(joint)].idx_q();
     const double p_min = robot_model.lowerPositionLimit[q_idx];
     const double p_max = robot_model.upperPositionLimit[q_idx];
+    const double margin = joint_group.at(joint)->position_margin_ang;
     if (!std::isfinite(p_min) || !std::isfinite(p_max) || !(p_min + margin < p_max - margin)) {
       RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' needs finite position limits with room for motion.",
                    joint.c_str());
       return controller_interface::CallbackReturn::FAILURE;
     }
-    p_lo_[i] = p_min + margin;
-    p_hi_[i] = p_max - margin;
+    p_lo_[r] = p_min + margin;
+    p_hi_[r] = p_max - margin;
+    position_margin_inv_[r] = 1.0 / margin;
     RCLCPP_INFO(get_node()->get_logger(),
                 "Position limits of '%s': [%.3f, %.3f], pushed back below %.3f and above %.3f", joint.c_str(), p_min,
-                p_max, p_lo_[i], p_hi_[i]);
+                p_max, p_lo_[r], p_hi_[r]);
   }
 
   const Eigen::Index joint_count = static_cast<Eigen::Index>(num_joints());
@@ -182,15 +196,15 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
   sigma_ = Eigen::VectorXd::Zero(joint_count);
   d_weight_ = Eigen::VectorXd::Zero(joint_count);
   v_start_ = Eigen::VectorXd::Zero(joint_count);
+  velocity_margin_inv_ = Eigen::VectorXd::Zero(joint_count);
+  damping_ = Eigen::VectorXd::Zero(joint_count);
   t_ = Eigen::VectorXd::Zero(joint_count);
-  tau_limit_ = Eigen::VectorXd::Zero(restricted_count);
-#ifndef NDEBUG
-  tau_ = Eigen::VectorXd::Zero(restricted_count);
-#endif
   for (Eigen::Index i = 0; i < joint_count; i++) {
     const bool is_restricted = i >= continuous_count;
     const std::string& joint = is_restricted ? restricted_joints_[static_cast<std::size_t>(i - continuous_count)] :
                                                continuous_joints_[static_cast<std::size_t>(i)];
+    const JointGroup& group = *joint_group.at(joint);
+    damping_[i] = group.damping;
     const int v_idx = robot_model.joints[robot_model.getJointId(joint)].idx_v();
     const double velocity_limit = robot_model.velocityLimit[v_idx];
     const double effort_limit = robot_model.effortLimit[v_idx];
@@ -203,18 +217,19 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
     }
     if (is_restricted) {
       const Eigen::Index r = i - continuous_count;
-      tau_limit_[r] = params_.position_limit.max_effort_rel * effort_limit;
+      tau_limit_[r] = group.position_max_effort_rel * effort_limit;
       // tau_limit * sigma^2 has the stiffness 2 * tau_limit / margin at |sigma| = 1
       RCLCPP_INFO(get_node()->get_logger(), "Position limit effort of '%s': %.3f of %.3f, stiffness at most %.1f",
-                  joint.c_str(), tau_limit_[r], effort_limit, 2.0 * tau_limit_[r] / margin);
+                  joint.c_str(), tau_limit_[r], effort_limit, 2.0 * tau_limit_[r] * position_margin_inv_[r]);
     }
 
-    v_start_[i] = velocity_limit - params_.velocity_limit.margin_ang;
-    if (!(v_start_[i] > 0.0)) {
-      RCLCPP_ERROR(get_node()->get_logger(), "The velocity limit margin of '%s' leaves no room for motion below %.3f.",
+    v_start_[i] = group.max_velocity_ang;
+    if (!(v_start_[i] < velocity_limit)) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Joint '%s' needs max_velocity_ang below its velocity limit %.3f.",
                    joint.c_str(), velocity_limit);
       return controller_interface::CallbackReturn::FAILURE;
     }
+    velocity_margin_inv_[i] = 1.0 / (velocity_limit - v_start_[i]);
     RCLCPP_INFO(get_node()->get_logger(), "Velocity limit of '%s': %.3f, damped above %.3f", joint.c_str(),
                 velocity_limit, v_start_[i]);
   }
@@ -231,9 +246,9 @@ FreeDriveController::on_configure([[maybe_unused]] const rclcpp_lifecycle::State
     return controller_interface::CallbackReturn::FAILURE;
   }
   velocity_release_alpha_ =
-      1.0 - std::exp(-1.0 / (static_cast<double>(get_update_rate()) * params_.velocity_limit.release_time));
+      1.0 - std::exp(-1.0 / (static_cast<double>(get_update_rate()) * params_.velocity_release_time));
   RCLCPP_DEBUG(get_node()->get_logger(), "Velocity limit release: %.3f s, %.5f per update at %u Hz",
-               params_.velocity_limit.release_time, velocity_release_alpha_, get_update_rate());
+               params_.velocity_release_time, velocity_release_alpha_, get_update_rate());
 
   if (params_.enable_introspection) {
     RCLCPP_INFO(get_node()->get_logger(), "Configuring ROS2control Introspection for internal state monitoring.");
@@ -301,8 +316,9 @@ FreeDriveController::on_activate([[maybe_unused]] const rclcpp_lifecycle::State&
   }
 
   // Preserve and replace all p, then i, then d gains: damping only
-  for (const double freedrive_gain : { 0.0, 0.0, params_.d_gain }) {
+  for (const bool is_d_gain : { false, false, true }) {
     for (std::size_t i = 0; i < joint_count; i++, ++command_it) {
+      const double freedrive_gain = is_d_gain ? damping_[static_cast<Eigen::Index>(i)] : 0.0;
       const std::optional<double> gain = duatic::controllers::compat::try_get_value(*command_it);
       // The hardware does not sanitize gains, a non-finite one would be restored
       if (!gain.has_value() || !std::isfinite(gain.value())) {
@@ -556,7 +572,8 @@ double FreeDriveController::drive_damping(const Eigen::Index drive) const
 
   const double weight = (drive_joints_.col(drive).array() * d_weight_.array()).maxCoeff();
   // From the minimum up to the tuned damping, never below the minimum
-  return std::max(params_.d_gain, params_.d_gain + (preserved_d_gain - params_.d_gain) * weight);
+  const double damping = damping_[drive];
+  return std::max(damping, damping + (preserved_d_gain - damping) * weight);
 }
 
 controller_interface::return_type FreeDriveController::update([[maybe_unused]] const rclcpp::Time& time,
@@ -571,16 +588,14 @@ controller_interface::return_type FreeDriveController::update([[maybe_unused]] c
   const Eigen::Index continuous_count = joint_count - restricted_count;
 
   // position limits
-  // Positions turn into 0 inside the margins and +-1 at the upper and lower limit
-  const double position_margin = params_.position_limit.margin_ang;
+  // Positions turn into the push direction: 0 inside the margins, +1 at the lower and -1 at the upper limit
   Eigen::VectorBlock<Eigen::VectorXd> sigma = sigma_.tail(restricted_count);
-  sigma.array() = ((sigma - p_hi_).array() / position_margin).max(0.0).min(1.0) -
-                  ((p_lo_ - sigma).array() / position_margin).max(0.0).min(1.0);
+  sigma.array() = ((p_lo_ - sigma).array() * position_margin_inv_.array()).max(0.0).min(1.0) -
+                  ((sigma - p_hi_).array() * position_margin_inv_.array()).max(0.0).min(1.0);
 
   // velocity limits
-  // Velocities turn into a weight rising smoothly from 0 at the band start to 1 at the limit
-  const double velocity_margin = params_.velocity_limit.margin_ang;
-  d_weight_.array() = ((d_weight_.array().abs() - v_start_.array()) / velocity_margin).max(0.0).min(1.0);
+  // Velocities turn into a weight rising smoothly from 0 at max_velocity_ang to 1 at the limit
+  d_weight_.array() = ((d_weight_.array().abs() - v_start_.array()) * velocity_margin_inv_.array()).max(0.0).min(1.0);
   d_weight_.array() = d_weight_.array().square() * (3.0 - 2.0 * d_weight_.array());
   // t rises at once and fades with the release time, so the damping holds between pushes
   t_ = d_weight_.cwiseMax(t_ + velocity_release_alpha_ * (d_weight_ - t_));
@@ -602,7 +617,7 @@ controller_interface::return_type FreeDriveController::update([[maybe_unused]] c
   command_it += static_cast<std::ptrdiff_t>(continuous_count);
   for (Eigen::Index r = 0; r < restricted_count; r++, ++command_it) {
     // Quadratic push-back
-    const double tau = -tau_limit_[r] * sigma[r] * std::abs(sigma[r]);
+    const double tau = tau_limit_[r] * sigma[r] * std::abs(sigma[r]);
 #ifndef NDEBUG
     tau_[r] = tau;
 #endif

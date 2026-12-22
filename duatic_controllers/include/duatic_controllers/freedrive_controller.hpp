@@ -78,18 +78,21 @@ private:
   std::vector<double> preserved_gains_pid_;     // all p, then all i, then all d gains; empty while not active
 
   // One entry per restricted joint
-  Eigen::VectorXd p_lo_;       // in rad, lower position limits raised by the margin
-  Eigen::VectorXd p_hi_;       // in rad, upper position limits lowered by the margin
-  Eigen::VectorXd tau_limit_;  // in Nm, push-back effort at the position limits
+  Eigen::VectorXd p_lo_;                 // in rad, lower position limits raised by the margin
+  Eigen::VectorXd p_hi_;                 // in rad, upper position limits lowered by the margin
+  Eigen::VectorXd position_margin_inv_;  // in 1/rad, inverse distance to the limits in which the push-back rises
+  Eigen::VectorXd tau_limit_;            // in Nm, push-back effort at the position limits
 #ifndef NDEBUG
   Eigen::VectorXd tau_;  // in Nm, commanded push-back efforts, debug builds only
 #endif
 
   // One entry per joint in claim order
-  Eigen::VectorXd sigma_;     // position limit weight in [-1, 1], 0 for continuous joints, read as positions first
-  Eigen::VectorXd d_weight_;  // d gain weight in [0, 1], read as velocities first
-  Eigen::VectorXd v_start_;   // in rad/s, start of the velocity limit damping
-  Eigen::VectorXd t_;         // velocity limit weight in [0, 1], fading with the release time
+  Eigen::VectorXd sigma_;                // push direction in [-1, 1], 0 if continuous, read as positions first
+  Eigen::VectorXd d_weight_;             // d gain weight in [0, 1], read as velocities first
+  Eigen::VectorXd v_start_;              // in rad/s, start of the velocity limit damping
+  Eigen::VectorXd velocity_margin_inv_;  // in s/rad, inverse width from v_start_ up to the velocity limit
+  Eigen::VectorXd damping_;              // minimum d gain of the joint's drive
+  Eigen::VectorXd t_;                    // velocity limit weight in [0, 1], fading with the release time
 
   double velocity_release_alpha_{ 1.0 };  // share of a lower velocity weight taken over per update
 
@@ -124,7 +127,7 @@ private:
   /**
    * @brief Returns the damping of one drive from the d gain weights d_weight_ of the joints.
    * @param drive Index of the drive, ordered as the joints.
-   * @return Damping between d_gain and the drive's preserved d gain.
+   * @return Damping between damping_ and the drive's preserved d gain.
    * @note The drive damps with the largest weight of the joints it turns, so a moving drive always damps.
    * @pre The controller is active and d_weight_ holds the d gain weights of this update.
    */

@@ -6,51 +6,60 @@ freedrive_controller:
     read_only: true
     validation:
       not_empty<>: null
-  joints:
-    type: string_array
-    default_value: []
-    description: "Names of joints used by the controller, all if empty"
-    read_only: true
-    validation:
-      unique<>: null
-  d_gain:
-    type: double
-    default_value: 0.01
-    description: "Minimum drive damping, applied while free driving inside the position and velocity limits"
-    validation:
-      gt_eq<>: [0.01]
-      lt_eq<>: [10.0]
-  position_limit:
-    margin_ang:
-      type: double
-      default_value: 0.10471975511965977  # 6 degrees
-      description: "Distance to a position limit in [rad] below which a torque pushes the joint back"
-      validation:
-        gt_eq<>: [0.001]
-        lt_eq<>: [6.283185307179586]  # one revolution
-    max_effort_rel:
-      type: double
-      default_value: 0.75
-      description: "Push-back effort at a position limit as a fraction of the joint's effort limit"
-      validation:
-        gt_eq<>: [0.0]
-        lt_eq<>: [1.0]
-  velocity_limit:
-    margin_ang:
-      type: double
-      default_value: 3.141592653589793  # half a revolution per second
-      description: "Width of the band below the joint's velocity limit in [rad/s] in which the damping rises"
-      validation:
-        gt_eq<>: [0.001]
-        lt_eq<>: [10.0]
-    release_time:
-      type: double
-      default_value: 0.2
-      description: "Time constant in [s] at which the velocity limit damping fades once a joint is slower again, it rises at once"
+
+  joint_groups:
+    names:
+      type: string_array
+      default_value: []
+      description: "Names of the joint groups, each configured below its name"
       read_only: true
       validation:
-        gt_eq<>: [0.001]
-        lt_eq<>: [1.0]
+        not_empty<>: null
+        unique<>: null
+    __map_names:
+      joints:
+        type: string_array
+        default_value: []
+        description: "Joints of the group, each joint in exactly one group"
+        read_only: true
+        validation:
+          not_empty<>: null
+          unique<>: null
+      damping:
+        type: double
+        default_value: 0.01
+        description: "Minimum d gain of the group's drives, also when a drive's own d gain is lower"
+        validation:
+          gt_eq<>: [0.01]
+          lt_eq<>: [10.0]
+      position_margin_ang:
+        type: double
+        default_value: 0.10471975511965977  # 6 degrees
+        description: "Distance to a position limit in [rad] below which a torque pushes the joint back"
+        validation:
+          gt_eq<>: [0.001]
+          lt_eq<>: [3.141592653589793]  # half a revolution
+      position_max_effort_rel:
+        type: double
+        default_value: 0.75
+        description: "Push-back effort at a position limit as a fraction of the joint's effort limit"
+        validation:
+          gt_eq<>: [0.0]
+          lt_eq<>: [1.0]
+      max_velocity_ang:
+        type: double
+        description: "Velocity in [rad/s] above which the damping rises up to the drive's own d gain at the URDF velocity limit"
+        validation:
+          gt_eq<>: [0.001]
+          lt_eq<>: [20.0]
+  velocity_release_time:
+    type: double
+    default_value: 0.2
+    description: "Time constant in [s] at which the velocity damping fades once a joint is slower again"
+    read_only: true
+    validation:
+      gt_eq<>: [0.001]
+      lt_eq<>: [1.0]
 
   enable_introspection:
     type: bool

@@ -212,7 +212,10 @@ std::vector<ControllerCase> controller_cases()
     make_case<duatic::controllers::ForceTorqueBroadcaster>(
         "force_torque_broadcaster",
         { { "sensor_names", std::vector<std::string>{ "tool" } }, { "sensors.tool.sensor_frame", "flange" } }),
-    make_case<duatic::controllers::FreeDriveController>("freedrive_controller", { { "joints", kJoints } }),
+    make_case<duatic::controllers::FreeDriveController>("freedrive_controller",
+                                                        { { "joint_groups.names", std::vector<std::string>{ "arm" } },
+                                                          { "joint_groups.arm.joints", kJoints },
+                                                          { "joint_groups.arm.max_velocity_ang", 7.0 } }),
     make_case<duatic::controllers::FreezeController>("freeze_controller",
                                                      { { "names", std::vector<std::string>{ "arm" } } }),
     make_case<duatic::controllers::GravityCompensationController>("gravity_compensation_controller",
@@ -382,11 +385,34 @@ protected:
   static inline std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
   static inline std::thread spin_thread_;
 
+  static std::vector<rclcpp::Parameter> group_parameters(const std::vector<std::string>& joints,
+                                                         const std::vector<rclcpp::Parameter>& parameters = {})
+  /// One joint group "arm" with the joints, damped above 7 rad/s, followed by the given parameters which override.
+  {
+    std::vector<rclcpp::Parameter> result = { { "joint_groups.names", std::vector<std::string>{ "arm" } },
+                                              { "joint_groups.arm.joints", joints },
+                                              { "joint_groups.arm.max_velocity_ang", 7.0 } };
+    result.insert(result.end(), parameters.begin(), parameters.end());
+    return result;
+  }
+
+  static controller_interface::return_type init(const std::vector<rclcpp::Parameter>& parameters)
+  /// Initialize a separate controller with only the given parameters, returns the result.
+  {
+    duatic::controllers::FreeDriveController controller;
+    controller_interface::ControllerInterfaceParams params;
+    params.controller_name = "freedrive_controller";
+    params.robot_description = kUrdf;
+    params.update_rate = kUpdateRate;
+    params.controller_manager_update_rate = kUpdateRate;
+    params.node_options = controller.define_custom_node_options().parameter_overrides(parameters);
+    return controller.init(params);
+  }
+
   std::uint8_t configure(const std::vector<std::string>& joints, const std::string& joint2_type = "revolute",
-                         std::vector<rclcpp::Parameter> parameters = {})
+                         const std::vector<rclcpp::Parameter>& parameters = {})
   /// Initialize and configure the controller, returns the resulting lifecycle state.
   {
-    parameters.emplace_back("joints", joints);
     std::string urdf = kUrdf;
     const std::string joint2 = R"(<joint name="joint2" type=")";
     urdf.replace(urdf.find(joint2) + joint2.size(), std::string("revolute").size(), joint2_type);
@@ -396,7 +422,8 @@ protected:
     params.robot_description = urdf;
     params.update_rate = kUpdateRate;
     params.controller_manager_update_rate = kUpdateRate;
-    params.node_options = controller_.define_custom_node_options().parameter_overrides(parameters);
+    params.node_options =
+        controller_.define_custom_node_options().parameter_overrides(group_parameters(joints, parameters));
     EXPECT_EQ(controller_.init(params), controller_interface::return_type::OK);
     return controller_.get_node()->configure().id();
   }
@@ -466,13 +493,57 @@ TEST_F(FreeDriveControllerTest, ClaimsInterfacesInBlocksInParameterOrder)
   EXPECT_EQ(controller_.state_interface_configuration().names, expected_states);
 }
 
-TEST_F(FreeDriveControllerTest, TakesAllMovableJointsIfNoneAreConfigured)
+TEST_F(FreeDriveControllerTest, RejectsIncompleteJointGroups)
 {
-  ASSERT_EQ(configure({}), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  const std::vector<std::pair<std::string, std::vector<rclcpp::Parameter>>> cases = {
+    { "no groups", {} },
+    { "no joints",
+      { { "joint_groups.names", std::vector<std::string>{ "arm" } },
+        { "joint_groups.arm.joints", std::vector<std::string>{} },
+        { "joint_groups.arm.max_velocity_ang", 7.0 } } },
+    { "no max velocity",
+      { { "joint_groups.names", std::vector<std::string>{ "arm" } }, { "joint_groups.arm.joints", kJoints } } },
+  };
+  for (const auto& [name, parameters] : cases) {
+    EXPECT_EQ(init(parameters), controller_interface::return_type::ERROR) << name;
+  }
+}
 
-  const std::vector<std::string> expected_states = { "joint1/position", "joint2/position", "joint1/velocity",
-                                                     "joint2/velocity" };
-  EXPECT_EQ(controller_.state_interface_configuration().names, expected_states);
+TEST_F(FreeDriveControllerTest, RejectsJointInSeveralGroups)
+{
+  EXPECT_EQ(configure(kJoints, "revolute",
+                      { { "joint_groups.names", std::vector<std::string>{ "arm", "wrist" } },
+                        { "joint_groups.wrist.joints", std::vector<std::string>{ "joint2" } },
+                        { "joint_groups.wrist.max_velocity_ang", 7.0 } }),
+            lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+}
+
+TEST_F(FreeDriveControllerTest, AppliesSettingsPerJointGroup)
+{
+  // joint1 in "arm" with the defaults, joint2 in "wrist" with more damping, damped above 4 rad/s
+  ASSERT_EQ(configure({ "joint1" }, "revolute",
+                      { { "joint_groups.names", std::vector<std::string>{ "arm", "wrist" } },
+                        { "joint_groups.wrist.joints", std::vector<std::string>{ "joint2" } },
+                        { "joint_groups.wrist.damping", 5.0 },
+                        { "joint_groups.wrist.max_velocity_ang", 4.0 } }),
+            lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  assign_interfaces();
+  ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  // At 5.5 rad/s joint1 is below its 7 rad/s, joint2 a quarter into its band, where smoothstep is 0.15625
+  const std::vector<std::tuple<double, double, double>> expected_damping = {
+    // velocity, damping of drive 1 and 2
+    { 0.0, 0.01, 5.0 },
+    { 5.5, 0.01, 5.0 + 0.15625 * (19.0 - 5.0) },
+  };
+  for (const auto& [velocity, damping_1, damping_2] : expected_damping) {
+    ASSERT_TRUE(state_storage_.at(2)->set_value(velocity));
+    ASSERT_TRUE(state_storage_.at(3)->set_value(velocity));
+    ASSERT_EQ(controller_.update(controller_.get_node()->now(), rclcpp::Duration::from_seconds(1.0 / kUpdateRate)),
+              controller_interface::return_type::OK);
+    EXPECT_NEAR(command(8), damping_1, 1e-9) << "moving at " << velocity;
+    EXPECT_NEAR(command(9), damping_2, 1e-9) << "moving at " << velocity;
+  }
 }
 
 TEST_F(FreeDriveControllerTest, ClaimsContinuousBeforeRestrictedJoints)
@@ -521,16 +592,12 @@ TEST_F(FreeDriveControllerTest, RejectsJointWithSeveralDegreesOfFreedom)
 
 TEST_F(FreeDriveControllerTest, RejectsNonFiniteParameters)
 {
-  for (const char* name : { "d_gain", "position_limit.max_effort_rel" }) {
-    duatic::controllers::FreeDriveController controller;
-    controller_interface::ControllerInterfaceParams params;
-    params.controller_name = "freedrive_controller";
-    params.robot_description = kUrdf;
-    params.update_rate = kUpdateRate;
-    params.controller_manager_update_rate = kUpdateRate;
-    params.node_options = controller.define_custom_node_options().parameter_overrides(
-        { rclcpp::Parameter(name, std::numeric_limits<double>::quiet_NaN()) });
-    EXPECT_EQ(controller.init(params), controller_interface::return_type::ERROR) << name;
+  for (const char* name :
+       { "joint_groups.arm.damping", "joint_groups.arm.position_margin_ang", "joint_groups.arm.position_max_effort_rel",
+         "joint_groups.arm.max_velocity_ang", "velocity_release_time" }) {
+    EXPECT_EQ(init(group_parameters(kJoints, { { name, std::numeric_limits<double>::quiet_NaN() } })),
+              controller_interface::return_type::ERROR)
+        << name;
   }
 }
 
@@ -542,14 +609,14 @@ TEST_F(FreeDriveControllerTest, RejectsLinearJoint)
 TEST_F(FreeDriveControllerTest, RejectsPositionMarginsWithoutRoomForMotion)
 {
   // Margins of 3 rad from both limits of [-3, 3] rad meet in the middle
-  EXPECT_EQ(configure(kJoints, "revolute", { { "position_limit.margin_ang", 3.0 } }),
+  EXPECT_EQ(configure(kJoints, "revolute", { { "joint_groups.arm.position_margin_ang", 3.0 } }),
             lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
 }
 
-TEST_F(FreeDriveControllerTest, RejectsVelocityMarginBeyondVelocityLimit)
+TEST_F(FreeDriveControllerTest, RejectsMaxVelocityAtVelocityLimit)
 {
-  // A velocity limit of 10 rad/s leaves no room for a margin of 10 rad/s
-  EXPECT_EQ(configure(kJoints, "revolute", { { "velocity_limit.margin_ang", 10.0 } }),
+  // The damping needs room to rise below the velocity limit of 10 rad/s
+  EXPECT_EQ(configure(kJoints, "revolute", { { "joint_groups.arm.max_velocity_ang", 10.0 } }),
             lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
 }
 
@@ -591,7 +658,7 @@ TEST_F(FreeDriveControllerTest, DampsWhileActiveAndRestoresControlOnDeactivation
 TEST_F(FreeDriveControllerTest, PushesRestrictedJointsAwayFromPositionLimits)
 {
   // joint2 is continuous and thus claimed first, joint1 is limited to +-3 rad and 100 Nm
-  ASSERT_EQ(configure(kJoints, "continuous", { { "position_limit.max_effort_rel", 0.3 } }),
+  ASSERT_EQ(configure(kJoints, "continuous", { { "joint_groups.arm.position_max_effort_rel", 0.3 } }),
             lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   assign_interfaces();
   ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
@@ -629,7 +696,7 @@ TEST_F(FreeDriveControllerTest, PushesRestrictedJointsAwayFromPositionLimits)
 TEST_F(FreeDriveControllerTest, ScalesPositionLimitEffortWithEffortLimit)
 {
   // The full effort limit of joint1
-  ASSERT_EQ(configure(kJoints, "continuous", { { "position_limit.max_effort_rel", 1.0 } }),
+  ASSERT_EQ(configure(kJoints, "continuous", { { "joint_groups.arm.position_max_effort_rel", 1.0 } }),
             lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   assign_interfaces();
   ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
@@ -643,12 +710,12 @@ TEST_F(FreeDriveControllerTest, ScalesPositionLimitEffortWithEffortLimit)
 
 TEST_F(FreeDriveControllerTest, AppliesParameterChangesOnReconfigure)
 {
-  ASSERT_EQ(configure(kJoints, "continuous", { { "position_limit.max_effort_rel", 0.3 } }),
+  ASSERT_EQ(configure(kJoints, "continuous", { { "joint_groups.arm.position_max_effort_rel", 0.3 } }),
             lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   const std::vector<std::string> commands = controller_.command_interface_configuration().names;
   const std::vector<std::string> states = controller_.state_interface_configuration().names;
   ASSERT_EQ(controller_.get_node()->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
-  ASSERT_TRUE(controller_.get_node()->set_parameter({ "position_limit.max_effort_rel", 1.0 }).successful);
+  ASSERT_TRUE(controller_.get_node()->set_parameter({ "joint_groups.arm.position_max_effort_rel", 1.0 }).successful);
   ASSERT_EQ(controller_.get_node()->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 
   // Joints are rebuilt, not appended, and the new effort applies
@@ -699,8 +766,7 @@ TEST_F(FreeDriveControllerTest, SchedulesDampingWithVelocityAndPosition)
 {
   // Both joints limited to 10 rad/s, so the band starts at 7 rad/s
   // The shortest release leaves 13.5 % of a weight per update, below the position weight of the last case
-  ASSERT_EQ(configure(kJoints, "revolute",
-                      { { "velocity_limit.margin_ang", 3.0 }, { "velocity_limit.release_time", 0.001 } }),
+  ASSERT_EQ(configure(kJoints, "revolute", { { "velocity_release_time", 0.001 } }),
             lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   assign_interfaces();
   ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
@@ -779,7 +845,8 @@ TEST_F(FreeDriveControllerTest, ResetsVelocityLimitDampingOnReactivation)
 
 TEST_F(FreeDriveControllerTest, KeepsMinimumDampingAboveLowerDriveGain)
 {
-  ASSERT_EQ(configure(kJoints, "revolute", { { "d_gain", 5.0 } }), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(configure(kJoints, "revolute", { { "joint_groups.arm.damping", 5.0 } }),
+            lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   assign_interfaces();
   ASSERT_TRUE(command_storage_.at(8)->set_value(2.0));
   ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
@@ -826,8 +893,7 @@ TEST_F(FreeDriveControllerTest, MapsDampingToCoupledDrives)
   hardware_node_->declare_parameter("torque_coupling.matrix",
                                     rclcpp::ParameterValue(std::vector<double>{ 1.0, 1.0, 0.0, 1.0 }), descriptor);
   // A velocity limit of 10 rad/s, the cases are ordered so that no weight a drive takes is fading
-  ASSERT_EQ(configure(kJoints, "revolute",
-                      { { "velocity_limit.margin_ang", 3.0 }, { "velocity_limit.release_time", 0.001 } }),
+  ASSERT_EQ(configure(kJoints, "revolute", { { "velocity_release_time", 0.001 } }),
             lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   assign_interfaces();
   ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
