@@ -53,6 +53,15 @@ namespace duatic::duadrive_interface
  * It manages internally a single instance of the SDK drive object.
  * The ethercat bus is always handled asynchronously in the background
  */
+/**
+ * @brief Result of the mock dynamics model for one drive, in its coupled coordinate
+ */
+struct MockDynamics
+{
+  double acceleration{ 0.0 };     // in rad/s^2, from all applied torques
+  double inverse_inertia{ 0.0 };  // in 1/(kg m^2), of the drive's own coordinate
+};
+
 class DuaDriveInterfaceMock : public DuaDriveInterfaceBase
 {
 public:
@@ -92,25 +101,50 @@ public:
    */
   void enforce_position(const double position);
   /**
-   * @brief Commanded joint torque, saturated to the configured limit
+   * @brief Saturated joint torque the drive applies from the last write until the next read, in Nm
    */
-  double get_saturated_joint_torque() const
+  double get_applied_joint_torque() const
   {
-    return std::clamp(command_.joint_torque, -max_joint_torque_, max_joint_torque_);
+    return applied_joint_torque_;
   }
   /**
    * @brief Register a mock dynamics model with the mock hardware
    */
-  void register_mock_dynamics(const std::function<double()>& acceleration_callback)
+  void register_mock_dynamics(const std::function<MockDynamics()>& dynamics_callback)
   {
-    mock_acceleration_callback_ = acceleration_callback;
+    mock_dynamics_callback_ = dynamics_callback;
   }
 
 private:
   double max_joint_velocity_{ 0.0 };
   double max_joint_torque_{ 0.0 };
   bool error_latched_{ false };
-  std::function<double()> mock_acceleration_callback_;
+  std::function<MockDynamics()> mock_dynamics_callback_;
+  static constexpr double velocity_decay_rate{ 0.5 };  // in 1/s, slowly removes energy from the mocked joint
+
+  // Gains of the JointPositionVelocityTorquePidGains mode, read from the drive parameter file and updated by writes
+  double pid_gains_mode_p_gain_{ 0.0 };
+  double pid_gains_mode_i_gain_{ 0.0 };
+  double pid_gains_mode_d_gain_{ 0.0 };
+
+  double applied_joint_torque_{ 0.0 };  // in Nm, set by write in the active mode, reported by the next read
+
+  /**
+   * @brief Applies a joint torque until the next read, saturated to the configured limit as the real drive does.
+   * @param torque Joint torque in Nm.
+   */
+  void apply_torque(double torque)
+  {
+    applied_joint_torque_ = std::clamp(torque, -max_joint_torque_, max_joint_torque_);
+  }
+
+  /**
+   * @brief Moves the joint by the mock acceleration of the dynamics model.
+   * @param dt Time step in s.
+   * @param stiffness P gain of the active mode.
+   * @param damping D gain of the active mode.
+   */
+  void integrate_acceleration(double dt, double stiffness = 0.0, double damping = 0.0);
 };
 
 /*

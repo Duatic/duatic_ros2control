@@ -115,7 +115,9 @@ protected:
   {
     drive_parameter_file_ =
         std::filesystem::temp_directory_path() / ("test_communication_timeout_" + std::to_string(getpid()) + ".yaml");
-    std::ofstream(drive_parameter_file_) << "{}\n";
+    // The mock drives start with the PID gains of this file
+    std::ofstream(drive_parameter_file_) << "modes:\n  - name: JointPositionVelocityTorquePidGains\n    gains: { p: "
+                                            "600.0, i: 0.5, d: 20.0 }\n";
   }
 
   void TearDown() override

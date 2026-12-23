@@ -66,6 +66,7 @@ concept MockDynamicModel = DynamicModel<MockDynamicModelT> &&
 {
   model.mock_effort_accelerations(serial_joint_state_span, serial_command_span);
   model.mocked_accelerations;
+  model.mocked_drive_inverse_inertias;
 };
 
 /*

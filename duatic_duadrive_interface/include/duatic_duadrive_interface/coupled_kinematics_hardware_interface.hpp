@@ -352,7 +352,11 @@ public:
       RCLCPP_INFO_STREAM(logger_, " - max joint velocity: " << drive_parameters[i].maximum_joint_velocity << " rad/s");
       RCLCPP_INFO_STREAM(logger_, " - max joint effort  : " << drive_parameters[i].maximum_joint_effort << " Nm");
 
-      drives_[i]->init(drive_parameters[i]);
+      if (drives_[i]->init(drive_parameters[i]) != hardware_interface::CallbackReturn::SUCCESS) {
+        RCLCPP_FATAL_STREAM(logger_,
+                            "Failed to 'init' drive: " << drive_parameters[i].joint_name << ". Aborting startup!");
+        return hardware_interface::CallbackReturn::FAILURE;
+      }
       current_active_drive_modes_.insert({ drives_[i]->get_name(), rsl_drive_sdk::mode::ModeEnum::Freeze });
 
       // Only for mock: enforce the starting position and attach the dynamic model
@@ -361,8 +365,10 @@ public:
         RCLCPP_INFO_STREAM(logger_, "Initial position: " << drive_parameters[i].joint_name
                                                          << " serial: " << serial_initial_positions[i]
                                                          << " coupled: " << coupled_mock_init_states[i].position);
-        drives_[i]->register_mock_dynamics(
-            [i, this]() { return std::exchange(this->dynamic_model_.mocked_accelerations[i], 0.0); });
+        drives_[i]->register_mock_dynamics([i, this]() {
+          return MockDynamics{ std::exchange(this->dynamic_model_.mocked_accelerations[i], 0.0),
+                               this->dynamic_model_.mocked_drive_inverse_inertias[i] };
+        });
       }
     }
 
@@ -540,20 +546,6 @@ public:
       }
     }
 
-    // Mock only: simulate with the (saturated) torques the mock drives actually apply
-    if constexpr (is_mock) {
-      // NOTE: overwrites both command buffers - they must not be used in their original form after this point
-      // (refreshed from the command interfaces in the next cycle)
-      for (std::size_t i = 0; i < drives_.size(); i++) {
-        commands_coupled_kinematics_[i].torque = drives_[i]->get_saturated_joint_torque();
-      }
-      kinematics_translator::map_from_coupled_to_serial(commands_coupled_kinematics_, commands_serial_kinematics_);
-      dynamic_model_.mock_effort_accelerations(state_serial_kinematics_,
-                                               commands_serial_kinematics_);  // This also includes gravity simulation
-      dynamic_model_.mocked_accelerations = kinematics_mapping::map_from_serial_to_coupled_coordinates(
-          dynamic_model_.mocked_accelerations);  // convert into coupled kinematics
-    }
-
     // Perform actual write action
     // Note this is still asynchronous to the bus communication
     for (auto& drive : drives_) {
@@ -562,6 +554,21 @@ public:
         return hardware_interface::return_type::ERROR;
       }
     }
+    // Mock only: simulate with the (saturated) torques the mock drives apply from this write on, they move in read
+    if constexpr (is_mock) {
+      // NOTE: overwrites both command buffers - they must not be used in their original form after this point
+      // (refreshed from the command interfaces in the next cycle)
+      for (std::size_t i = 0; i < drives_.size(); i++) {
+        commands_coupled_kinematics_[i].torque = drives_[i]->get_applied_joint_torque();
+      }
+      kinematics_translator::map_from_coupled_to_serial(commands_coupled_kinematics_, commands_serial_kinematics_);
+      dynamic_model_.mock_effort_accelerations(state_serial_kinematics_,
+                                               commands_serial_kinematics_);  // This also includes gravity simulation
+      dynamic_model_.mocked_accelerations = kinematics_mapping::map_from_serial_to_coupled_coordinates(
+          dynamic_model_.mocked_accelerations);  // convert into coupled kinematics
+      dynamic_model_.template map_inverse_inertias_to_coupled<kinematics_mapping>();
+    }
+
     // A brake target write blocks for one SDO round-trip, so at most one drive writes it per cycle, in turn
     for (std::size_t n = 0; n < drives_.size(); n++) {
       const std::size_t i = (next_brake_write_ + n) % drives_.size();

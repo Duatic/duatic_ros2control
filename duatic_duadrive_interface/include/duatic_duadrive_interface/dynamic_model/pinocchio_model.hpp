@@ -51,6 +51,24 @@ public:
   void mock_effort_accelerations(const std::span<const SerialJointState> serial_joint_state_span,
                                  const std::span<const SerialCommand> serial_command_span);
 
+  /**
+   * @brief Maps the inverse inertia of the last mock_effort_accelerations() into the drives' coupled coordinates.
+   * @tparam MappingT Serial to coupled mapping of the hardware, linear in the coordinates.
+   * @note Fills mocked_drive_inverse_inertias with the diagonal of T Minv T^T.
+   */
+  template <class MappingT>
+  void map_inverse_inertias_to_coupled()
+  {
+    for (Eigen::Index j = 0; j < mocked_inverse_inertia_.cols(); j++) {
+      mapping_input_ = mocked_inverse_inertia_.col(j);
+      mapped_inverse_inertia_.col(j) = MappingT::map_from_serial_to_coupled_coordinates(mapping_input_);
+    }
+    for (Eigen::Index i = 0; i < mapped_inverse_inertia_.rows(); i++) {
+      mapping_input_ = mapped_inverse_inertia_.row(i).transpose();
+      mocked_drive_inverse_inertias[i] = MappingT::map_from_serial_to_coupled_coordinates(mapping_input_)[i];
+    }
+  }
+
 private:
   pinocchio::Model model_;
   pinocchio::Data data_;
@@ -59,9 +77,13 @@ private:
   Eigen::VectorXd tau_;
   Eigen::VectorX<Eigen::Index> joint_model_map_q_;  // containing idx_q
   Eigen::VectorX<Eigen::Index> joint_model_map_v_;  // containing idx_v
+  Eigen::MatrixXd mocked_inverse_inertia_;          // inverse joint space inertia over the drives, serial coordinates
+  Eigen::MatrixXd mapped_inverse_inertia_;          // T Minv, preallocated for the mapping
+  Eigen::VectorXd mapping_input_;                   // preallocated input of the mapping
 
 public:
   Eigen::VectorXd mocked_accelerations;
+  Eigen::VectorXd mocked_drive_inverse_inertias;  // inverse inertia of each drive's coupled coordinate
 };
 
 }  // namespace duatic::duadrive_interface::dynamic_model

@@ -24,9 +24,11 @@
 
 #include "duatic_duadrive_interface/dynamic_model/pinocchio_model.hpp"
 
+#include <algorithm>
 #include <exception>
 
 #include "Eigen/Dense"
+
 #include <pinocchio/parsers/urdf.hpp>
 #include <pinocchio/algorithm/aba.hpp>
 
@@ -50,6 +52,11 @@ void PinocchioModel::init(const hardware_interface::HardwareComponentInterfacePa
   joint_model_map_q_.resize(drive_cnt);
   joint_model_map_v_.resize(drive_cnt);
   mocked_accelerations = Eigen::VectorXd::Zero(drive_cnt);
+  mocked_inverse_inertia_ = Eigen::MatrixXd::Zero(drive_cnt, drive_cnt);
+  mapped_inverse_inertia_ = Eigen::MatrixXd::Zero(drive_cnt, drive_cnt);
+  mapping_input_ = Eigen::VectorXd::Zero(drive_cnt);
+  // No inertia is known before the first write, so the first integration is explicit
+  mocked_drive_inverse_inertias = Eigen::VectorXd::Zero(drive_cnt);
 
   // build drive-index map
   for (Eigen::Index i = 0; i < drive_cnt; i++) {
@@ -79,6 +86,16 @@ void PinocchioModel::mock_effort_accelerations(const std::span<const SerialJoint
   // reverse map
   for (Eigen::Index i = 0; i < joint_model_map_q_.size(); i++) {
     mocked_accelerations[i] = data_.ddq[joint_model_map_v_[i]];
+  }
+
+  // For the implicit integration of the mock drives, pinocchio fills only the upper triangle
+  pinocchio::computeMinverse(model_, data_, q_);
+  for (Eigen::Index i = 0; i < joint_model_map_v_.size(); i++) {
+    for (Eigen::Index j = 0; j < joint_model_map_v_.size(); j++) {
+      const Eigen::Index row = std::min(joint_model_map_v_[i], joint_model_map_v_[j]);
+      const Eigen::Index col = std::max(joint_model_map_v_[i], joint_model_map_v_[j]);
+      mocked_inverse_inertia_(i, j) = data_.Minv(row, col);
+    }
   }
 }
 
