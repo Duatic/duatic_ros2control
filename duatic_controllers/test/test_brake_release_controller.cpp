@@ -32,11 +32,18 @@
 #include <duatic_controllers/brake_release_controller.hpp>
 #include <duatic_controllers/ros2_control_compat.hpp>
 
+#ifdef DUATIC_COLLISION_EXISTS
+#include <duatic_collision/collision_interface.hpp>
+#endif
+
 namespace
 {
 const std::vector<std::string> kJoints = { "joint1", "joint2" };
 constexpr unsigned int kUpdateRate = 100;
 constexpr char kGravityCompensation[] = "gravity_compensation_controller";
+#ifdef DUATIC_COLLISION_EXISTS
+constexpr char kCollisionSystem[] = "System";
+#endif
 
 /**
  * @brief Build a robot description whose single ros2_control hardware handles the given joints.
@@ -82,6 +89,13 @@ hardware_interface::InterfaceDescription describe(const std::string& full_name)
     info.data_type = "int32";
     info.initial_value = "0";
   }
+#ifdef DUATIC_COLLISION_EXISTS
+  // The collision interfaces of the hardware are unsigned integers, a request of 0 is none
+  if (info.name == "collision_request" || info.name == "collision_state") {
+    info.data_type = "uint32";
+    info.initial_value = "0";
+  }
+#endif
   return { full_name.substr(0, slash), info };
 }
 
@@ -266,6 +280,27 @@ protected:
     ASSERT_TRUE(interface->set_value(value));
   }
 
+#ifdef DUATIC_COLLISION_EXISTS
+  /**
+   * @brief The collision request last written for the system, as the hardware would read it.
+   */
+  std::uint32_t collision_request() const
+  {
+    const auto interface = find(command_storage_, std::string(kCollisionSystem) + "/collision_request");
+    return interface ? interface->get_optional<std::uint32_t>().value_or(~0u) : ~0u;
+  }
+
+  /**
+   * @brief Consume the collision request of the system, as the hardware does at its next write.
+   */
+  void consume_collision_request()
+  {
+    const auto interface = find(command_storage_, std::string(kCollisionSystem) + "/collision_request");
+    ASSERT_TRUE(interface) << "Command interface not claimed: " << kCollisionSystem << "/collision_request";
+    ASSERT_TRUE(interface->set_value(static_cast<std::uint32_t>(duatic::collision::CollisionDetectionRequest::kNone)));
+  }
+#endif
+
   /**
    * @brief Interface with the given full name in the storage, nullptr if the controller does not claim it.
    */
@@ -295,6 +330,35 @@ protected:
   {
     return command(std::string(kGravityCompensation) + "/" + joint + "/effort");
   }
+
+#ifdef DUATIC_COLLISION_EXISTS
+  /**
+   * @brief Configure a controller in mode "auto" with the collision system, set its collision state, and
+   * activate it. The state is set before the activation, as the hardware reports it then.
+   */
+  void start_with_collision_state(std::uint32_t state)
+  {
+    serve_coupling(kCollisionSystem, kJoints, { 1.0, 0.0, 0.0, 1.0 });
+    const std::vector<std::string> systems = { kCollisionSystem };
+    ASSERT_EQ(configure(make_urdf(kCollisionSystem, kJoints), { { "collision_systems", systems } }),
+              lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    std::vector<hardware_interface::LoanedStateInterface> state_loans;
+    for (const auto& name : controller_.state_interface_configuration().names) {
+      state_storage_.push_back(std::make_shared<hardware_interface::StateInterface>(describe(name)));
+      state_loans.emplace_back(state_storage_.back(), nullptr);
+    }
+    std::vector<hardware_interface::LoanedCommandInterface> command_loans;
+    for (const auto& name : controller_.command_interface_configuration().names) {
+      command_storage_.push_back(std::make_shared<hardware_interface::CommandInterface>(describe(name)));
+      command_loans.emplace_back(command_storage_.back(), nullptr);
+    }
+    const auto collision_state = find(state_storage_, std::string(kCollisionSystem) + "/collision_state");
+    ASSERT_TRUE(collision_state) << "State interface not claimed: " << kCollisionSystem << "/collision_state";
+    ASSERT_TRUE(collision_state->set_value(state));
+    controller_.assign_interfaces(std::move(command_loans), std::move(state_loans));
+    ASSERT_EQ(controller_.get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  }
+#endif
 
   /**
    * @brief Configure and activate a controller in mode "auto" for kJoints, each driven by its own drive.
@@ -476,3 +540,65 @@ TEST_F(BrakeReleaseControllerTest, ManualModeHoldsEachReleasedBrakeAndWaitsForAl
   EXPECT_EQ(brake_target("joint2"), 2);
   EXPECT_TRUE(logged_error("Cannot deactivate, service not available: /controller_manager/switch_controller"));
 }
+
+#ifdef DUATIC_COLLISION_EXISTS
+TEST_F(BrakeReleaseControllerTest, ClaimsCollisionInterfacesOnlyForConfiguredSystems)
+{
+  start_auto();
+  const auto commands = controller_.command_interface_configuration().names;
+  const auto states = controller_.state_interface_configuration().names;
+  EXPECT_EQ(std::count(commands.begin(), commands.end(), "System/collision_request"), 0);
+  EXPECT_EQ(std::count(states.begin(), states.end(), "System/collision_state"), 0);
+}
+
+// A collision detection that is on in any of its states
+class BrakeReleaseControllerCollisionTest
+  : public BrakeReleaseControllerTest,
+    public testing::WithParamInterface<duatic::collision::CollisionDetectionState>
+{
+};
+
+TEST_P(BrakeReleaseControllerCollisionTest, SwitchesCollisionDetectionOffAndOnAgain)
+{
+  using duatic::collision::CollisionDetectionRequest;
+  start_with_collision_state(static_cast<std::uint32_t>(GetParam()));
+
+  // Off before the first update
+  EXPECT_EQ(collision_request(), static_cast<std::uint32_t>(CollisionDetectionRequest::kDisable));
+
+  // The hardware consumes the request
+  consume_collision_request();
+  step(3);
+  EXPECT_EQ(collision_request(), static_cast<std::uint32_t>(CollisionDetectionRequest::kNone));
+
+  // Armed again
+  ASSERT_EQ(controller_.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_EQ(collision_request(), static_cast<std::uint32_t>(CollisionDetectionRequest::kEnable));
+}
+
+INSTANTIATE_TEST_SUITE_P(StartStates, BrakeReleaseControllerCollisionTest,
+                         testing::Values(duatic::collision::CollisionDetectionState::kArmed,
+                                         duatic::collision::CollisionDetectionState::kFrozen,
+                                         duatic::collision::CollisionDetectionState::kReleasing),
+                         [](const testing::TestParamInfo<duatic::collision::CollisionDetectionState>& info) {
+                           switch (info.param) {
+                             case duatic::collision::CollisionDetectionState::kArmed:
+                               return "Armed";
+                             case duatic::collision::CollisionDetectionState::kFrozen:
+                               return "Frozen";
+                             default:
+                               return "Releasing";
+                           }
+                         });
+
+TEST_F(BrakeReleaseControllerTest, LeavesCollisionDetectionAloneThatWasSwitchedOff)
+{
+  using duatic::collision::CollisionDetectionRequest;
+  using duatic::collision::CollisionDetectionState;
+  start_with_collision_state(static_cast<std::uint32_t>(CollisionDetectionState::kDisarmed));
+  EXPECT_EQ(collision_request(), static_cast<std::uint32_t>(CollisionDetectionRequest::kNone));
+  ASSERT_EQ(controller_.get_node()->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  // Not switched on, as it was not on before
+  EXPECT_EQ(collision_request(), static_cast<std::uint32_t>(CollisionDetectionRequest::kNone));
+}
+#endif
