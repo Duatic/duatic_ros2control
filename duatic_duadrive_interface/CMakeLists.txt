@@ -13,6 +13,7 @@ set(PUBLIC_DEPENDENCY_TARGETS
   rsl_drive_sdk::rsl_drive_sdk
   ecat_sdk_master::ecat_sdk_master
   pinocchio::pinocchio
+  duatic_hardware_interface_plugin_base::duatic_hardware_interface_plugin_base
 )
 
 # Package name = target namespace; list exceptions via find_package() separately

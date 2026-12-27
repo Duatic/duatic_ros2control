@@ -27,6 +27,7 @@
 
 /*stl*/
 #include <cmath>
+#include <cstdint>
 #include <variant>
 #include <vector>
 #include <string>
@@ -95,7 +96,7 @@ constexpr std::string compatible_to_string(const T& val)
   }
 }
 
-using SupportedVariant = std::variant<double*, int*, bool*>;
+using SupportedVariant = std::variant<double*, int*, std::uint32_t*, bool*>;
 using StateInterfaceMapping = std::vector<std::pair<hardware_interface::StateInterface::SharedPtr, SupportedVariant>>;
 using CommandInterfaceMapping =
     std::vector<std::pair<hardware_interface::CommandInterface::SharedPtr, SupportedVariant>>;
