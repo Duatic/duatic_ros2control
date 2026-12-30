@@ -77,8 +77,7 @@ public:
    */
   hardware_interface::CallbackReturn configure() final;
   /**
-   * @brief perform the deactivation procedure of this drive component
-   * This will try to put the drive into freeze mode
+   * @copydoc DuaDriveInterfaceBase::deactivate
    */
   hardware_interface::CallbackReturn deactivate() final;
   /**
