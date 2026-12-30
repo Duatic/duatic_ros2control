@@ -56,6 +56,43 @@ constexpr bool sanitize_command_input(double& cmd)
 }
 
 /**
+ * @brief Take a drive out of operation: engage its brake, if it has one, and request the Standby state.
+ *
+ * Standby switches the motor off but does not engage the brake.
+ * @param drive Drive to take out of operation.
+ * @param has_brake True if the joint has a brake.
+ * @throws duadrive_sdk::DuaDriveAccessError if the brake command could not be written. The drive then keeps executing
+ * its last command, as nothing else would hold the joint.
+ * @note Blocks for one SDO access if the joint has a brake.
+ * @warning Nothing holds a joint without a brake in Standby, it falls under load.
+ */
+inline void take_out_of_operation(duadrive_sdk::v1::DuaDriveBase& drive, const bool has_brake)
+{
+  if (has_brake) {
+    // Before the motor command, which must not reach the drive if the brake stays open
+    drive.configuration_interface().write_target_brake_state(duadrive_sdk::v1::BrakeState::Engaged);
+    drive.stage_command(duadrive_sdk::v1::DisableCommand());
+  } else {
+    drive.stage_command(duadrive_sdk::v1::FreezeCommand());
+  }
+  // In ControlOp the drive reports a PDO timeout once the bus stops
+  drive.set_fsm_goal_state(duadrive_sdk::v1::FSMState::Standby);
+  drive.sync_write();
+}
+
+/**
+ * @brief Check if a drive is in operation, only then may it get motor commands or have its brake released.
+ *
+ * A drive that was taken out of operation reaches its goal state too, but without motor torque.
+ * @param drive Drive to check.
+ * @return True if ControlOp is requested and was reached in the latest reading.
+ */
+inline bool is_in_operation(const duadrive_sdk::v1::DuaDriveBase& drive)
+{
+  return drive.get_fsm_goal_state() == duadrive_sdk::v1::FSMState::ControlOp && drive.fsm_goal_state_reached();
+}
+
+/**
  * @brief true if at least one warning flag is set
  */
 inline bool any_set(const duadrive_sdk::v1::Warnings& w)

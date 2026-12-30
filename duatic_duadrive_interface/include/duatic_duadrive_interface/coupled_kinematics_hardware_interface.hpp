@@ -435,16 +435,21 @@ public:
 
   hardware_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State& /*previous_state*/) override
   {
+    // A drive that fails must not keep the remaining ones from engaging their brakes
+    bool all_deactivated = true;
+    for (auto& drive : drives_) {
+      if (drive->deactivate() != hardware_interface::CallbackReturn::SUCCESS) {
+        RCLCPP_FATAL_STREAM(logger_, "Failed to 'deactivate' drive: " << drive->get_name());
+        all_deactivated = false;
+      }
+    }
+    if (!all_deactivated) {
+      // The hardware stays active, so write() keeps using the limiters
+      return hardware_interface::CallbackReturn::FAILURE;
+    }
     // Allow the limiters to be re-seeded with the measured position on the next activation
     for (auto& limiter : position_limiters_) {
       limiter.reset();
-    }
-    for (auto& drive : drives_) {
-      // Call deactivate for each drive and propagate errors if necessary
-      if (drive->deactivate() != hardware_interface::CallbackReturn::SUCCESS) {
-        RCLCPP_FATAL_STREAM(logger_, "Failed to 'deactivate' drive: " << drive->get_name() << ". Aborting startup!");
-        return hardware_interface::CallbackReturn::FAILURE;
-      }
     }
     return hardware_interface::CallbackReturn::SUCCESS;
   }

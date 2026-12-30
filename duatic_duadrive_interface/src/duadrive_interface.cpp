@@ -256,25 +256,20 @@ hardware_interface::CallbackReturn DuaDriveInterface::activate()
 }
 hardware_interface::CallbackReturn DuaDriveInterface::deactivate()
 {
-  if (drive_) {
-    // Deactivation engages the brake directly, a target still waiting is obsolete
-    pending_brake_target_.reset();
-    if (params_.has_brake) {
-      // in case we have a brake -> disable drive and engage the brake
-
-      drive_->stage_command(duadrive_sdk::v1::DisableCommand());
-      drive_->configuration_interface().write_target_brake_state(duadrive_sdk::v1::BrakeState::Engaged);
-    } else {
-      // in case we have no brake -> enable freeze mode (NOTE: the drives will go into standby state during shutdown and
-      // will nevertheless result into a falling arm)
-
-      drive_->stage_command(duadrive_sdk::v1::FreezeCommand());
-    }
-    // Otherwise we have a pdo timeout
-    drive_->set_fsm_goal_state(duadrive_sdk::v1::FSMState::Standby);
-    drive_->sync_write();
+  if (!drive_) {
+    return hardware_interface::CallbackReturn::SUCCESS;
   }
-
+  // Deactivation engages the brake directly, a target still waiting is obsolete
+  pending_brake_target_.reset();
+  try {
+    take_out_of_operation(*drive_, params_.has_brake);
+  } catch (const std::exception& e) {
+    RCLCPP_ERROR_STREAM(logger_, "Failed to take out of operation: " << get_name() << ": " << e.what());
+    return hardware_interface::CallbackReturn::FAILURE;
+  }
+  if (params_.has_brake) {
+    current_brake_state_ = duadrive_sdk::v1::BrakeState::Engaged;
+  }
   return hardware_interface::CallbackReturn::SUCCESS;
 }
 
@@ -352,7 +347,7 @@ hardware_interface::return_type DuaDriveInterface::write([[maybe_unused]] const 
 {
   drive_->sync_write();
   // Only write the command if we are already in the correct state
-  if (drive_->fsm_goal_state_reached()) {
+  if (is_in_operation(*drive_)) {
     // Convert command vector into a duadrive_sdk command
     // Make sure to be in the right mode
 
@@ -400,7 +395,7 @@ hardware_interface::return_type DuaDriveInterface::write([[maybe_unused]] const 
 }
 bool DuaDriveInterface::write_pending_brake_target()
 {
-  if (!pending_brake_target_ || !drive_->fsm_goal_state_reached()) {
+  if (!pending_brake_target_ || !is_in_operation(*drive_)) {
     return false;
   }
   const auto target = *pending_brake_target_;

@@ -159,7 +159,10 @@ public:
   virtual hardware_interface::CallbackReturn configure();
   /**
    * @brief perform the deactivation procedure of this drive component
-   * This will try to put the drive into freeze mode
+   * This engages the brake, if the joint has one, and requests the Standby state
+   * @return SUCCESS if the drive got its commands, FAILURE if the brake command could not be written. The drive then
+   * keeps executing its last command.
+   * @note blocks for one SDO access if the joint has a brake
    */
   virtual hardware_interface::CallbackReturn deactivate();
   /**
