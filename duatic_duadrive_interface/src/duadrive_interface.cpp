@@ -148,6 +148,11 @@ hardware_interface::CallbackReturn DuaDriveInterface::activate()
   using namespace duadrive_sdk::v1;  // NOLINT(build/namespaces)
 
   RCLCPP_INFO_STREAM(logger_, "Activate drive: " << drive_->get_ethercat_device_info().name);
+  if (params_.has_brake) {
+    // A drive that lost its master holds the joint by motor, and clearing its error below switches the motor off
+    drive_->configuration_interface().write_target_brake_state(BrakeState::Engaged);
+    current_brake_state_ = BrakeState::Engaged;
+  }
   // We are now in the realtime loop
   // In case we are in error state clear the error and try again
   auto status_word = drive_->read_status_word();
