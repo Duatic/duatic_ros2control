@@ -25,6 +25,7 @@
 
 /*stl*/
 #include <filesystem>
+#include <fstream>
 
 /*drive sdk*/
 #include "ecat_sdk_master/EthercatMasterSingleton.hpp"
@@ -35,6 +36,23 @@
 
 namespace duatic::duadrive_interface
 {
+
+namespace
+{
+/**
+ * @brief First CPU the kernel isolates from the scheduler (isolcpus).
+ * @return The CPU number, or -1 when no CPU is isolated.
+ */
+int first_isolated_cpu()
+{
+  std::ifstream isolated("/sys/devices/system/cpu/isolated");
+  int cpu = -1;
+  if (!(isolated >> cpu)) {
+    return -1;
+  }
+  return cpu;
+}
+}  // namespace
 
 DuaDriveInterface::DuaDriveInterface(rclcpp::Logger logger) : DuaDriveInterfaceBase(logger)
 {
@@ -61,7 +79,9 @@ hardware_interface::CallbackReturn DuaDriveInterface::init(const DuaDriveInterfa
     .networkInterface = ethercat_bus,
     .timeStep = 0.001,
     .doBusDiagnosis = false,
-    .logErrorCounters = false
+    .logErrorCounters = false,
+    .rtPrio = params.ethercat_thread_priority.value_or(ecat_master::EthercatMasterConfiguration{}.rtPrio),
+    .rtCpu = params.ethercat_thread_cpu ? *params.ethercat_thread_cpu : first_isolated_cpu()
   };  // TODO(firesurfer) set timestep according to the update rate of ros2control (or spin asynchronously)
 
   // Obtain an instance of the bus from the singleton - if there is no instance it will be created
@@ -207,9 +227,7 @@ hardware_interface::CallbackReturn DuaDriveInterface::activate()
   if (!drive_->setMaxMotorVelocity(maximum_motor_velocity)) {
     throw std::runtime_error("Failed to configure maximum motor velocity");
   }
-  RCLCPP_INFO_STREAM(logger_, "Maximum joint velocity: " << params_.maximum_joint_velocity << " rad/s "
-                                                         << " Maximum motor velocity: " << maximum_motor_velocity
-                                                         << " rad/s");
+  RCLCPP_INFO_STREAM(logger_, "Maximum joint velocity: " << params_.maximum_joint_velocity << " rad/s");
 
   // Maximum torque -- NOTE: this overrides any values configured in the drive config files
   const auto maximum_motor_torque = params_.maximum_joint_effort * hw_limits_gain;
@@ -256,6 +274,8 @@ hardware_interface::CallbackReturn DuaDriveInterface::activate()
 hardware_interface::CallbackReturn DuaDriveInterface::deactivate()
 {
   if (drive_) {
+    // Deactivation engages the brake directly, a target still waiting is obsolete
+    pending_brake_target_.reset();
     if (params_.has_brake) {
       // in case we have a brake -> disable drive and engage the brake
       rsl_drive_sdk::Command cmd;
@@ -320,13 +340,24 @@ hardware_interface::return_type DuaDriveInterface::read([[maybe_unused]] const r
   // This is just as a feedback for certain controllers - we cannot command acceleration to the drive
   state_.joint_acceleration_commanded = command_.joint_acceleration;
   state_.joint_torque_commanded = reading.getCommanded().getJointTorque();
-  state_.current_q_commanded = reading.getCommanded().getCurrent();
+  // The commanded block of the reading is overwritten by the host-side command in the SDK
+  // (current is never set there -> 0); use the drive-reported desired current from the state instead
+  state_.current_q_commanded = state.getDesiredCurrentQ();
   // Some control mode information
   state_.joint_freeze_mode_commanded = command_.joint_freeze_mode;
   state_.current_drive_mode = active_mode_;
   state_.current_drive_state = state.getStatusword().getStateEnum();
 
+  // Update brake release state
+  motor_travel_.update(state.getMotorPosition());
+  state_.brake_released = (!params_.has_brake || motor_travel_.span() > params_.brake_clearance) ? 1.0 : 0.0;
+
   return hardware_interface::return_type::OK;
+}
+void DuaDriveInterface::reset_brake_released()
+{
+  motor_travel_.reset();
+  state_.brake_released = params_.has_brake ? 0.0 : 1.0;
 }
 hardware_interface::return_type DuaDriveInterface::write([[maybe_unused]] const rclcpp::Time& time,
                                                          [[maybe_unused]] const rclcpp::Duration& period)
@@ -374,12 +405,8 @@ hardware_interface::return_type DuaDriveInterface::write([[maybe_unused]] const 
       current_target_brake_state = command_.target_brake_state;
       // Safety check that only valid values are commanded
       if (current_target_brake_state >= 0 && current_target_brake_state < 3) {
-        rsl_drive_sdk::BrakeState target_brake_state =
-            static_cast<rsl_drive_sdk::BrakeState>(current_target_brake_state);
-        RCLCPP_INFO_STREAM(logger_, "New brake target state:" << target_brake_state);
-        drive_->setBrakeTargetState(target_brake_state);
-
-        current_brake_state_ = target_brake_state;
+        // The SDO blocks, so the system writes the brake targets of its drives one per cycle
+        pending_brake_target_ = static_cast<rsl_drive_sdk::BrakeState>(current_target_brake_state);
       }
     }
 
@@ -396,6 +423,22 @@ hardware_interface::return_type DuaDriveInterface::write([[maybe_unused]] const 
 
   // From this part of the drive API we do not get any feedback. Therefore we can only return OK here
   return hardware_interface::return_type::OK;
+}
+bool DuaDriveInterface::write_pending_brake_target()
+{
+  if (!pending_brake_target_ || !drive_->goalStateHasBeenReached()) {
+    return false;
+  }
+  const auto target = *pending_brake_target_;
+  pending_brake_target_.reset();
+  if (!drive_->setBrakeTargetState(target)) {
+    // The brake keeps its state, and so does the freeze guard in write()
+    RCLCPP_ERROR_STREAM(logger_, "Failed to write brake target state " << target << " for: " << get_name());
+    return true;
+  }
+  RCLCPP_INFO_STREAM(logger_, "New brake target state:" << target);
+  current_brake_state_ = target;
+  return true;
 }
 
 }  // namespace duatic::duadrive_interface

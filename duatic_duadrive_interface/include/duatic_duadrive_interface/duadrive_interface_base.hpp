@@ -28,6 +28,7 @@
 // System
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <thread>
@@ -54,10 +55,16 @@ struct DuaDriveInterfaceParameters
   std::string drive_parameter_file_path;
   int device_address;
   bool has_brake{ true };
+  // motor travel in [rad] that an engaged brake pin still allows
+  double brake_clearance{};
   double maximum_joint_effort{};
   double maximum_joint_velocity{};
   // interval after which we assume there is a communication issue
   std::chrono::milliseconds communication_timeout{ 100 };
+  // CPU the EtherCAT thread is pinned to, -1 to leave it unpinned; unset for the first isolated CPU
+  std::optional<int> ethercat_thread_cpu{};
+  // real-time priority of the EtherCAT thread; unset for the default of the EtherCAT master
+  std::optional<int> ethercat_thread_priority{};
 };
 struct DuaDriveInterfaceInfo
 {
@@ -91,6 +98,8 @@ struct DuaDriveInterfaceState
   double temperature_coil_B{};
   double temperature_coil_C{};
   double bus_voltage{};
+  // 1.0 once motor motion proved the brake pin is out, 0.0 otherwise
+  double brake_released{};
 
   // These 2 fields are not exported to the outside but are just intended to be used within the coupled kinematics
   // hardware interface
@@ -160,6 +169,20 @@ public:
    * @brief perform a single write on the drive component
    */
   virtual hardware_interface::return_type write(const rclcpp::Time& time, const rclcpp::Duration& period);
+  /**
+   * @brief start measuring brake release motion from the current position
+   */
+  virtual void reset_brake_released()
+  {
+  }
+  /**
+   * @brief write the brake target state recorded by write() to the drive
+   * @return true if a write was attempted, which blocks the caller for one SDO round-trip
+   */
+  virtual bool write_pending_brake_target()
+  {
+    return false;
+  }
 
   void stage_command(const DuaDriveInterfaceCommands command)
   {

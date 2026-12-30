@@ -28,6 +28,7 @@
 // System
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <thread>
@@ -41,6 +42,7 @@
 #include <ecat_sdk_master/EthercatMasterSingleton.hpp>
 #include <rsl_drive_sdk/Drive.hpp>
 
+#include "duatic_duadrive_interface/travel_range.hpp"
 #include "duatic_duadrive_interface/duadrive_utils.hpp"
 #include "duatic_duadrive_interface/duadrive_interface_base.hpp"
 
@@ -87,6 +89,15 @@ public:
    * @brief perform a single write on the drive component
    */
   hardware_interface::return_type write(const rclcpp::Time& time, const rclcpp::Duration& period) final;
+  /**
+   * @brief reset the brake release status and the motor travel seen so far
+   */
+  void reset_brake_released() final;
+  /**
+   * @brief write the brake target state recorded by write() to the drive
+   * @return true if a write was attempted, which blocks the caller for one SDO round-trip
+   */
+  bool write_pending_brake_target() final;
 
 private:
   ecat_master::EthercatMasterSingleton::Handle ecat_master_handle_;
@@ -94,9 +105,12 @@ private:
 
   rsl_drive_sdk::Statusword last_status_word_;
   rsl_drive_sdk::BrakeState current_brake_state_{ rsl_drive_sdk::BrakeState::Engaged };
+  TravelRange motor_travel_;
 
   float configured_gear_ratio_{ 0.0 };
   int current_target_brake_state{ 0 };
+  // Brake target waiting for write_pending_brake_target(), the latest command wins
+  std::optional<rsl_drive_sdk::BrakeState> pending_brake_target_;
 
   // Gets called when the bus startup has been finished but before going into the RT loop
   void on_bus_startup_finished();
